@@ -2,6 +2,7 @@
 # Paired ICE/GL replay arms on one proxy panel; scores each arm with the competition-pinned RDKit.
 #   bash run_arms.sh np250
 set -x
+export PYTHONPATH=/kaggle/rdkit2026   # notebook installs rdkit 2026.03.3 from a wheel; the image has none
 P=$1; R=/kaggle/repo; C=/kaggle/proxy/$P/proxy_capture; O=/kaggle/arms/$P; mkdir -p $O
 rm -rf /kaggle/input/panel; mkdir -p /kaggle/input/panel; cp $R/analysis/proxy/out/$P/test.parquet /kaggle/input/panel/
 AN=$R/runs/proxy_$P/analog_cands.json; OURS=$R/newstack/out/analogs_$P.json
