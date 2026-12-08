@@ -74,7 +74,7 @@ def _run(j):
         return qid, {'__error__': repr(e)}
 
 
-def build(n):
+def build(n, workers=6):
     global JOBS
     import pyarrow.dataset as pds
     L = json.loads((OUT / 'lotus.json').read_text())
@@ -112,8 +112,10 @@ def build(n):
             pool = by_formula.get(r0.molecular_formula, {})
             if len(pool) < 2:
                 continue
-            ranked = sorted(pool, key=lambda c: -(P.get(c, [0])[0]))[:TOPK]
-            if k not in ranked:
+            full = sorted(pool, key=lambda c: -(P.get(c, [0])[0]))
+            ranked = full[:TOPK]
+            added = k not in ranked                      # truth outside first stage: flagged, dropped when training
+            if added:
                 ranked = ranked[:TOPK - 1] + [k]
             cands = [(c, pool.get(c) or r0.normalized_smiles) for c in ranked]
             query = [(row.precursor_mz - ION_OFFSETS[row.adduct], 0 if str(row.ionization_mode).lower().startswith('pos') else 1,
@@ -121,12 +123,12 @@ def build(n):
             qid = f'{name}:{k}'
             truth_key = se.ident(r0.normalized_smiles)
             jobs.append((qid, truth_key, r0.molecular_formula, query, cands))
-            meta[qid] = {'group': name, 'truth': k, 'truth_id': truth_key, 'cands': cands}
+            meta[qid] = {'group': name, 'truth': k, 'truth_id': truth_key, 'cands': cands, 'added': added, 'pool_n': len(pool)}
     print(f'{len(jobs)} queries ({sum(m["group"] == "tims" for m in meta.values())} timsTOF)', flush=True)
     se.load_globals()
     JOBS = jobs
     rows, t0 = [], time.time()
-    with mp.get_context('fork').Pool(6) as pool:
+    with mp.get_context('fork').Pool(workers) as pool:
         for i, (qid, feats) in enumerate(pool.imap_unordered(_run, range(len(jobs)), chunksize=4), 1):
             m = meta[qid]
             if '__error__' in feats:
@@ -136,7 +138,7 @@ def build(n):
                 if f is None:
                     continue
                 p = P.get(ck, [0, 0, 0, 0])
-                rows.append({'qid': qid, 'group': m['group'], 'cand': ck, 'smiles': smi, 'stage_rank': rank,
+                rows.append({'qid': qid, 'group': m['group'], 'cand': ck, 'smiles': smi, 'stage_rank': rank, 'added': int(m['added']), 'pool_n': m['pool_n'],
                              'label': int(ck == m['truth'] or se.ident(smi) == m['truth_id']),
                              'lsid': p[0], 'lpmid': p[1], 'ndep': p[2], 'npbits': p[3],
                              'lotus_n': (L.get(ck) or {}).get('n', 0), **{kk: (vv if vv is not None else 0.0) for kk, vv in f.items()}})
@@ -148,6 +150,6 @@ def build(n):
 
 
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('--n', type=int, default=5000)
+    ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('--n', type=int, default=5000); ap.add_argument('--workers', type=int, default=6)
     a = ap.parse_args()
-    popularity() if a.cmd == 'popularity' else build(a.n)
+    popularity() if a.cmd == 'popularity' else build(a.n, a.workers)
