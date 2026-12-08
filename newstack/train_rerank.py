@@ -92,7 +92,12 @@ def main():
 
     _, m = model()
     pred = fit(kind, m, X, y, df.qid)
-    panel_eval(pred)
+    if kind == 'lgb':
+        m.booster_.save_model(str(OUT / 'rerank_lgb.txt'))
+        (OUT / 'rerank_cols.json').write_text(json.dumps(list(X.columns)))
+        print('saved', OUT / 'rerank_lgb.txt')
+    if '--no-panel' not in sys.argv:
+        panel_eval(pred)
 
 
 def panel_eval(pred, k=5):
