@@ -9,6 +9,7 @@ cd repo && git pull -q --ff-only && ln -sfn $W/data data && cd $W
 python -m venv --system-site-packages venv
 PY=$W/venv/bin/python; K=$W/venv/bin/kaggle
 venv/bin/pip install -q kaggle rdkit==2026.3.3 pyarrow pandas scikit-learn lightgbm
+mkdir -p ~/.config/kaggle   # parallel kaggle calls race to create it
 mark() { echo "STAGE $1 $(date +%T)"; }
 mark data
 ( cd data && [ -f train.parquet ] || { $K competitions download -c enveda-CASMI26-molecule-id-mass-spectra -p . -q && unzip -o -q '*.zip' && rm -f *.zip; } ) &
