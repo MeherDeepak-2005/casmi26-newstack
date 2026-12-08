@@ -1,0 +1,25 @@
+{
+  "id": "meherdeepak2005/casmi26-frigid-val",
+  "title": "casmi26-frigid-val",
+  "code_file": "frigid_val.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [],
+  "dataset_sources": [
+    "heliosli/casmi26-frigid-e1",
+    "flyfish666/casmi26-ms-gpt-20261031-public-assets",
+    "flyfish666/casmi26-ms-gpt-msg20261031-profile",
+    "metric/rdkit-2026-3-3-wheel"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:9a6bcfda6d03b2cd9aa347ee8c1bae62043328ed0f4afe9bda014e4f8bbf9435",
+  "machine_shape": "NvidiaTeslaT4"
+}

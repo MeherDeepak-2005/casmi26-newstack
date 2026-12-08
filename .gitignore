@@ -1,0 +1,32 @@
+# data & large artifacts (download on the machine instead)
+data/
+runs/**
+!runs/proxy_np250/
+!runs/proxy_vis400/
+!runs/proxy_*/submission.csv
+!runs/proxy_*/analog_cands.json
+!runs/proxy_*/score.json
+*.so*
+analysis/audit_inputs/
+analysis/out/
+newstack/out/library.npz
+newstack/out/lotus.json
+newstack/out/*.log
+*.npz
+*.npy
+*.pt
+*.pth
+*.ckpt
+*.pkl
+!newstack/out/fragml.pkl
+*.zip
+*.gz
+*.log
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+# secrets
+.env
+kaggle.json
+*token*
+.claude/settings.local.json

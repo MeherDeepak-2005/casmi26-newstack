@@ -1,0 +1,92 @@
+{
+  "format_version": 1,
+  "feature_order": [
+    "pop_f",
+    "z_pop",
+    "log_sid",
+    "z_log_sid",
+    "np_like",
+    "z_np",
+    "pool_source",
+    "src",
+    "lib_max_f",
+    "z_lib",
+    "n_heavy",
+    "pm_mass",
+    "pool_sz",
+    "ensemble_score",
+    "z_ensemble_score"
+  ],
+  "hgb_params": {
+    "max_depth": 4,
+    "max_iter": 150,
+    "learning_rate": 0.05,
+    "min_samples_leaf": 30,
+    "l2_regularization": 2.0,
+    "random_state": 42,
+    "early_stopping": false
+  },
+  "training": {
+    "feature_matrix_sha256": "46228e1f127bc9a339c14e63032dfe63c65450c100ddf338f95fc641bbe1981d",
+    "rows": 20531,
+    "queries": 236,
+    "positives": 236,
+    "full_panel_export_max_abs_error": 1.1102230246251565e-16
+  },
+  "preprocessing": "float64_query_moments_round_8_v2",
+  "cv_reference": {
+    "arm": "db_ensemble",
+    "mrr25": 0.9111985472154964,
+    "report_sha256": "154a2e0683a3be653e1b1dd157d3eeb9f50992eae29600a26efe0b1a5600cfad",
+    "oof_predictions_sha256": "305c4dfa7617b343e12d82eaa322614e38bd04a267117503bab7e6120a5680b9",
+    "note": "Query-disjoint out-of-fold result, not a training metric."
+  },
+  "historical_cv_reference": {
+    "mrr25": 0.9128934624697336,
+    "summary_sha256": "94cdabb3cf40482c7244a2168bacb6a2e3412d26be47bcf66d48a82890151248",
+    "note": "Uses previous preprocessing; not the deployment CV result."
+  },
+  "neural_weights": {
+    "spec2mol_r": 0.4,
+    "graph_d7": 0.3,
+    "graph_d5": 0.3
+  },
+  "checkpoint_sha256": {
+    "spec2mol_r.pt": "7fcb420d7f4849a90a278303439f0965a9645e695ed98e6d474bd6885db70eb3",
+    "graph_d5.pt": "6249b2a09655997a6514dac285cda4a839ffba8b9dae5355af3be080901e8381",
+    "graph_d7.pt": "c74f3d69384b45a8165e6047ae2d62552b953fa47ece2facc513c6ac61704db5"
+  },
+  "model_source_sha256": {
+    "ensemble_infer.py": "6fb5507eadcb4c059a4aa1fca87c057d453f227f9f0a7f617017fb56240ee502",
+    "old_specmol_features.py": "fc3507f4d2ca74a6ba58ee99397c7715d4eb410b36ccadbc492e319c9d025059",
+    "old_specmol_model.py": "6e0cd774cdbb79ccaf6d1defc9e1d741e1f009bd77a6711eec9d5684b8fd16f0",
+    "old_specmol_spectrum.py": "a43645129f54a6cb3b14a6cd61e0c3885cb0e06e179c0532223288ea55dcac54",
+    "ranking.py": "f7f0a5b2253a80b41c7e4d1bcf9387176faf5bd20cfd8397d707184410088429",
+    "spec2mol_r_features.py": "b81f7748d2efa5fc1fff67ae241d9e7fbe680646d5737815c4452678df291579",
+    "spec2mol_r_graph.py": "4a5c5d0e7fb15b287c87daf5696b8a212d3c6713f57e39b3d7acdf492db562f4",
+    "spec2mol_r_graph_inference.py": "913cd39501c42f2a7d9c4d66b2b1f9755fa2863ccec382c345f90bdb75b94915",
+    "spec2mol_r_graph_model.py": "c82f16bbce9e4ae606b024b44391b68ab7afd2553f4e973f47887f4c117cc8b4",
+    "spec2mol_r_inference.py": "4f88174ca2980cfdc5763b7d6cd88f67a622aac2c01d84d978946ac7a0b77f01",
+    "spec2mol_r_model.py": "fd650a0a04f223dc2772b51a2be4c0740cf3e286f3727709309abe1dbb7bd9a4",
+    "spec2mol_r_spectrum.py": "49f3e03bac6e66f49172afdb37ae713bce950461eaed298a833b43cee3ad697f",
+    "spec2mol_r_training.py": "def242dc07f9133f5c89f80cb8ba122e5b737b7cd92dbdaa7a0e278918214412"
+  },
+  "acceptance_report_sha256": "11010324d96302e0785c5a57e589efcf43010c310762c1a04b86bdcc79d28e05",
+  "training_source_sha256": "f8d1eea4d6d2f09c4581990ef40c0c801692be5b43642f2ac40fe35bb1f2f34d",
+  "runtime_source_sha256": "1980b7b4a64f37102336ff4553147d1e0a01252658947b12907a49f8558cc072",
+  "model_sha256": "75e2029fe5736663c62e1ded3d26c0d9e50e22380a66a03e2d11ed04b2a8828d",
+  "versions": {
+    "python": "3.11.15",
+    "numpy": "2.4.3",
+    "pandas": "2.3.3",
+    "sklearn": "1.9.0"
+  },
+  "caveats": [
+    "Selected public candidate panel; these results do not establish generalization to unseen retrieval settings or unexposed data.",
+    "Query normalization uses each test query\u2019s unlabeled candidate set (transductive).",
+    "No hyperparameter or ensemble weight tuning performed.",
+    "The graph panel was used for stopping/model selection; upstream prior and checkpoint exposure remains unresolved.",
+    "Early stopping is explicitly disabled; the original benchmark used the scikit-learn auto default.",
+    "Historical fold assignments were not recovered; GroupKFold on the supplied candidate row order constructs deterministic equivalent folds."
+  ]
+}

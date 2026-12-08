@@ -1,0 +1,25 @@
+{
+  "id": "meherdeepak2005/casmi26-pure-neural-retrieval",
+  "title": "casmi26-pure-neural-retrieval",
+  "code_file": "casmi26-pure-neural-retrieval.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [],
+  "dataset_sources": [
+    "metric/rdkit-2026-3-3-wheel",
+    "meherdeepak2005/casmi26-graph-ensemble-assets",
+    "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",
+    "dmitriigluzdov/casmi26-pubchem-popularity-prior"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:fc720c15545eb096a510e1f085b17fc118387a007599424d953a4f327b71cacf",
+  "machine_shape": ""
+}

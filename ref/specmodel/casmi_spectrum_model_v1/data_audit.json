@@ -1,0 +1,42 @@
+{
+  "sources": [
+    {
+      "path": "/kaggle/input/competitions/enveda-CASMI26-molecule-id-mass-spectra/train.parquet",
+      "sha256": "9423f90ec08b941a9646b535bf0606183e86ff0c5a297978f5a70693d41bcd98",
+      "input_rows": 2539608,
+      "accepted": 2430327,
+      "columns": [
+        "ingest_lib",
+        "normalized_smiles",
+        "inchikey",
+        "inchikey14",
+        "molecular_formula",
+        "ionization_mode",
+        "instrument_type",
+        "adduct",
+        "adduct_orig",
+        "precursor_mz",
+        "precursor_error_ppm",
+        "ms2_mzs",
+        "ms2_normalized_intensities",
+        "num_peaks",
+        "base_peak_intensity",
+        "collision_energy_ev",
+        "collision_energy_orig",
+        "collision_energy_orig_units"
+      ]
+    }
+  ],
+  "rejected": {
+    "duplicate_model_input": 10242,
+    "too_few_peaks": 99039
+  },
+  "spectra": 2430327,
+  "molecules": 273833,
+  "competition_identities": 273833,
+  "validation_identities": 27383,
+  "excluded_external_validation_spectra": 0,
+  "unique_external_only_identities": 0,
+  "identity": "stereo-stripped tautomer-canonical InChIKey14; no salt stripping or uncharging",
+  "limitation": "Random molecular holdout, not scaffold-disjoint; no hidden test data read."
+}
