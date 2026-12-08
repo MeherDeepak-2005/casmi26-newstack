@@ -57,7 +57,7 @@ def run(panel):
                         break
                 insk = {k(x) for x in ins}
                 for x in ins:
-                    src.setdefault(k(x), 'o')
+                    src[k(x)] = 'o'                      # our channel generated it independently
                 lst = (lst[:p - 1] + ins + [s for s in lst[p - 1:] if k(s) not in insk])[:25]
             ok = lambda s: k(s) in tr.aliases and (tr.cls != 3 or (src.get(k(s)) == 'o') or v_an.get(mid, False))
             r = next((i for i, s in enumerate(lst, 1) if ok(s)), None)
