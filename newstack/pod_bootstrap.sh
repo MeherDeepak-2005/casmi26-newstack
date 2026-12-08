@@ -10,6 +10,7 @@ python -m venv --system-site-packages venv
 PY=$W/venv/bin/python; K=$W/venv/bin/kaggle
 venv/bin/pip install -q kaggle rdkit==2026.3.3 pyarrow pandas scikit-learn lightgbm
 mkdir -p ~/.config/kaggle   # parallel kaggle calls race to create it
+WORKERS=${WORKERS:-30}   # nproc reports the host (256), not the pod quota
 mark() { echo "STAGE $1 $(date +%T)"; }
 mark data
 ( cd data && [ -f train.parquet ] || { $K competitions download -c enveda-CASMI26-molecule-id-mass-spectra -p . -q && unzip -o -q '*.zip' && rm -f *.zip; } ) &
@@ -21,7 +22,7 @@ cd repo
 mark library;    [ -f newstack/out/library.npz ] || $PY newstack/build_library.py
 mark lotus;      [ -f newstack/out/lotus.json ] || $PY newstack/lotus_table.py
 mark popularity; [ -f newstack/out/pubchem_pop.json ] || $PY newstack/build_trainset.py popularity
-mark trainset;   [ -f newstack/out/rerank_train.parquet ] || $PY newstack/build_trainset.py build --n 6000 --workers $(nproc)
+mark trainset;   [ -f newstack/out/rerank_train.parquet ] || $PY newstack/build_trainset.py build --n 6000 --workers ${WORKERS:-30}
 mark rerank;     $PY newstack/train_rerank.py --no-panel
 mark assets
 A=$W/assets; mkdir -p $A
@@ -41,6 +42,6 @@ cp runs/proxy_np250/submission.csv /tmp/np_sub.csv
 cp runs/proxy_np250/submission.csv /tmp/np_sub_base.csv
 ( cd newstack && NS_LIB=$PWD/out/library.npz $PY ns_infer.py /tmp/np_test.parquet /tmp/np_sub.csv ../runs/proxy_np250/analog_cands.json \
     --rerank out/rerank_lgb.txt --pc $W/data/pubchem_prior --lotus out/lotus.json --tau 1.5 --lam 1.0 --mode tail \
-    --workers $(nproc) --budget 900 )
+    --workers ${WORKERS:-30} --budget 900 )
 $PY -c "import pandas as p;a=p.read_csv('/tmp/np_sub_base.csv');b=p.read_csv('/tmp/np_sub.csv');print('rows',len(a),len(b),'rank1 changed',(a.smiles.str.split(';').str[0]!=b.smiles.str.split(';').str[0]).sum(),'lists changed',(a.smiles!=b.smiles).sum())"
 mark done
