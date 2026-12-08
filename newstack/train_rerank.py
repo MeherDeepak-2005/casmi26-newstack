@@ -118,8 +118,8 @@ def panel_eval(pred, k=5):
         D['score'] = pred(featurize(D))
         D['z'] = D.groupby('qid').score.transform(lambda v: (v - v.mean()) / (v.std() + 1e-9))
         res = {}
-        for tau in (None, 0.0, 0.5, 1.0, 1.5):
-            for lam in ((0.0,) if tau is None else (0.25, 0.5, 1.0)):
+        for tau in (None, 0.0, 1.0, 1.5, 2.0):
+            for lam in ((0.0,) if tau is None else (0.5, 1.0, 1.5, 2.0, 3.0, 5.0)):
                 per, resc, brk = defaultdict(list), 0, 0
                 for mid, tr in truth.iterrows():
                     full = [s for s in v66.get(mid, '').split(';') if s][:25]
