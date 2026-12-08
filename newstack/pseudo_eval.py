@@ -42,12 +42,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--panels', default='np250,vis400')
     ap.add_argument('--workers', type=int, default=6)
+    ap.add_argument('--hide-panel', action='store_true', help='hide every panel identity from the library')
+    ap.add_argument('--rules', default='none,direct>=0.7,all_rank1')
     a = ap.parse_args()
     se.load_globals()
     report = {}
     for panel in a.panels.split(','):
         truth = sp.load_truth(panel)
         jobs = panel_queries(panel, truth)
+        se.LIB_HIDE = set().union(*[set(a) for a in truth.aliases]) if a.hide_panel else set()
         v66 = pd.read_csv(ROOT / f'runs/proxy_{panel}/submission.csv', dtype=str, keep_default_na=False).set_index('molecule_id').smiles
         A = json.load(open(ROOT / f'runs/proxy_{panel}/analog_cands.json'))
         v_an = sp.analog_hits(ROOT / f'runs/proxy_{panel}/analog_cands.json', truth)
@@ -68,13 +71,31 @@ def main():
             pseudo[mid] = {'smi': top1, 'mass': ExactMolWt(m), 'key': sp.scorer_key(top1),
                            'specs': [(mode, mz, it) for _, mode, mz, it in job[2]],
                            'direct': float((A.get(mid) or {}).get('direct', 0.0)), 'correct': sp.scorer_key(top1) in tr.aliases}
+        oracle = {}
+        for job in jobs:                                 # ceiling: other molecules' TRUE structures as parents
+            mid = job[4]; tr = truth.loc[mid]
+            from rdkit.Chem.Descriptors import ExactMolWt
+            from rdkit import Chem
+            m = Chem.MolFromSmiles(tr.smiles)
+            if m is None:
+                continue
+            oracle[mid] = {'smi': tr.smiles, 'mass': ExactMolWt(m), 'key': sp.scorer_key(tr.smiles), 'cls': int(tr.cls),
+                           'specs': [(mode, mz, it) for _, mode, mz, it in job[2]], 'direct': 1.0, 'correct': True}
         print(f'{panel}: {len(pseudo)} pseudo labels, {sum(p["correct"] for p in pseudo.values())} correct', flush=True)
         report[panel] = {}
-        for rule, thr in (('none', None), ('direct>=0.7', 0.7), ('all_rank1', -1.0)):
+        for rule, thr in [(r, t) for r, t in (('none', None), ('direct>=0.7', 0.7), ('all_rank1', -1.0),
+                                              ('oracle_cls12', 'o12'), ('oracle_all', 'oall')) if r in a.rules.split(',')]:
             t0 = time.time()
             JOBS = []
             for job in jobs:
-                extra = [] if thr is None else [p for m, p in pseudo.items() if m != job[4] and p['direct'] >= thr]
+                if thr is None:
+                    extra = []
+                elif thr == 'o12':
+                    extra = [p for m, p in oracle.items() if m != job[4] and p['cls'] in (1, 2)]
+                elif thr == 'oall':
+                    extra = [p for m, p in oracle.items() if m != job[4]]
+                else:
+                    extra = [p for m, p in pseudo.items() if m != job[4] and p['direct'] >= thr]
                 JOBS.append((job, extra))
             res = {}
             with mp.get_context('fork').Pool(a.workers) as pool:
@@ -91,8 +112,8 @@ def main():
             report[panel][rule] = row
             print(f'  {rule:12s} analog-channel MRR ' + ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}' for k, v in row.items())
                   + f'  ({time.time() - t0:.0f}s)', flush=True)
-            Path(ROOT / f'newstack/out/analogs_{panel}_pseudo_{rule.replace(">=", "ge")}.json').write_text(json.dumps(res))
-    (ROOT / 'newstack/out/pseudo_eval.json').write_text(json.dumps(report, indent=1))
+            Path(ROOT / f'newstack/out/analogs_{panel}_pseudo_{rule.replace(">=", "ge")}{"_hidepanel" if a.hide_panel else ""}.json').write_text(json.dumps(res))
+    (ROOT / f"newstack/out/pseudo_eval{'_oracle' if 'oracle' in a.rules else ''}{'_hidepanel' if a.hide_panel else ''}.json").write_text(json.dumps(report, indent=1))
 
 
 if __name__ == '__main__':

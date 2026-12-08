@@ -43,6 +43,9 @@ N_PARENTS = 32
 PPM = 10
 
 
+LIB_HIDE = set()                             # extra library-only hides (e.g. every panel identity)
+
+
 def load_globals():
     global LIB, RULES
     z = np.load(os.environ.get('NS_LIB', ROOT / 'newstack/out/library.npz'), allow_pickle=False)
@@ -103,7 +106,7 @@ def run_query(args):
     def hidden(i):
         if i < 0:
             return extra[-i - 1].get('key') in hide_keys or extra[-i - 1].get('key') == key
-        return str(LIB['keys'][i]) in hide_keys or (LIB['formula'][i] == formula and ident(str(LIB['smiles'][i])) == key)
+        return str(LIB['keys'][i]) in hide_keys or str(LIB['keys'][i]) in LIB_HIDE or (LIB['formula'][i] == formula and ident(str(LIB['smiles'][i])) == key)
 
     # ---- 1. parents by modified cosine
     deltas = {e: RULES.EDIT_MASS[e] for e in RULES.ALL_EDITS}
