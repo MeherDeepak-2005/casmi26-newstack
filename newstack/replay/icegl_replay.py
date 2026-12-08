@@ -14,13 +14,14 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--pre', required=True); ap.add_argument('--out', required=True)
 ap.add_argument('--ours'); ap.add_argument('--analog'); ap.add_argument('--analog-out')
 ap.add_argument('--n', type=int, default=0); ap.add_argument('--tau', type=float, default=0.8)
-ap.add_argument('--at', type=int, default=2)
+ap.add_argument('--at', type=int, default=2); ap.add_argument('--tag', default='arm')
 a = ap.parse_args()
 
 import pandas as pd
 from rdkit import Chem
-work = Path('/kaggle/working/replay'); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
-for d in ('/kaggle/working/ice_work', '/kaggle/working/gl_work'):
+work = Path(f'/kaggle/working/replay_{a.tag}'); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
+ICE_W, GL_W = f'/kaggle/working/ice_work_{a.tag}', f'/kaggle/working/gl_work_{a.tag}'
+for d in (ICE_W, GL_W):
     shutil.rmtree(d, ignore_errors=True)
 sub = pd.read_csv(a.pre, dtype=str, keep_default_na=False)
 injected = {}
@@ -52,7 +53,8 @@ print(f'[replay] injected into {len(injected)} molecules (n={a.n}, tau={a.tau}, 
 g = {'ROOT': str(work), 'IS_RERUN': True, '__name__': '__replay__'}
 t0 = time.time()
 exec(compile((HERE / 'cell41_icekeep1.py').read_text(), 'cell41', 'exec'), g)
-exec(compile((HERE / 'cell42_icegl2.py').read_text(), 'cell42', 'exec'), g)
+code42 = (HERE / 'cell42_icegl2.py').read_text().replace('/kaggle/working/ice_work', ICE_W).replace('/kaggle/working/gl_work', GL_W)
+exec(compile(code42, 'cell42', 'exec'), g)
 print(f'[replay] ICE/GL stage {time.time() - t0:.0f}s status={g.get("_FW", {}).get("status")}', flush=True)
 out = pd.read_csv(work / 'submission.csv', dtype=str, keep_default_na=False)
 out['smiles'] = [';'.join(s.split(';')[:25]) for s in out.smiles]
