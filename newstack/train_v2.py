@@ -262,8 +262,8 @@ def residual_basis(net, D, ids, n_drop=20, chunk=512):
         es.append(torch.cat([e1, e2, e3], -1).float())
     e = torch.cat(es)
     e = e - e.mean(0, keepdim=True)
-    _, _, vt = torch.linalg.svd(e, full_matrices=True)
-    return vt[n_drop:].T.contiguous()
+    _, _, vt = torch.linalg.svd(e.cpu().double(), full_matrices=True)   # small [n, 256]: CPU avoids cusolver handle OOM
+    return vt[n_drop:].T.contiguous().float().to(e.device)
 
 
 @torch.inference_mode()
@@ -439,6 +439,8 @@ def main():
     rng_e = np.random.default_rng(0)
     v2q = [int(q) for q in rng_e.permutation(list(D.v2_lists))[:a.eval_n]]
     t_e = time.time()
+    if dev.type == 'cuda':
+        torch.cuda.empty_cache()
     v2_res, calib = evaluate(net, D, v2q, D.v2_lists)
     ck['calibration'] = calib
     v3_res = None
