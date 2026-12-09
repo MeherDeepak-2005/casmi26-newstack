@@ -1,0 +1,272 @@
+"""HybridV2: peak-set transformer spectrum tower <-> 4-layer residual/JK GNN molecule tower with (adduct, CE) FiLM.
+
+Subspaces (each slice L2-normalized independently):
+  molecule  e1 (64, GNN + FP MLP), e2 (128, GNN only), e3 (64, GNN only)
+  spectrum  z1 (64), z2 (128), fp_logits (3,176)
+No descriptor inputs. Peak-query decoder f(e3, phi(m/z, neutral loss, CE, adduct)) -> log(1 + intensity).
+"""
+import math
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+import v2_common as V
+
+SIZES = {
+    'S': dict(width=192, heads=6, layers=4, ffn_dim=480, graph_width=128, fp_width=128),
+    'M': dict(width=256, heads=8, layers=4, ffn_dim=512, graph_width=192, fp_width=128),
+    'L': dict(width=384, heads=8, layers=6, ffn_dim=960, graph_width=256, fp_width=256),
+}
+NMETA = 10
+E1, E2, E3 = 64, 128, 64
+
+
+@dataclass
+class GraphBatch:
+    atoms: torch.Tensor
+    edges: torch.Tensor
+    bonds: torch.Tensor
+    graph_index: torch.Tensor
+    sizes: torch.Tensor
+    num_graphs: int
+
+
+def batch_from_store(store, ids):
+    """Gather graphs `ids` (LongTensor) from a flat store into one disconnected GraphBatch (all on store device)."""
+    dev = ids.device
+    sizes = store['atom_cnt'][ids]
+    a_start = store['atom_off'][ids]
+    cum_a = sizes.cumsum(0) - sizes
+    n_atoms = int(sizes.sum())
+    gi = torch.repeat_interleave(torch.arange(len(ids), device=dev), sizes)
+    a_idx = torch.arange(n_atoms, device=dev) + torch.repeat_interleave(a_start - cum_a, sizes)
+    es = store['edge_cnt'][ids]
+    e_start = store['edge_off'][ids]
+    cum_e = es.cumsum(0) - es
+    n_e = int(es.sum())
+    if n_e:
+        e_idx = torch.arange(n_e, device=dev) + torch.repeat_interleave(e_start - cum_e, es)
+        edges = store['edges'][:, e_idx].long() + torch.repeat_interleave(cum_a, es)[None]
+        bonds = store['bonds'][e_idx].float()
+    else:
+        edges = torch.zeros((2, 0), dtype=torch.long, device=dev)
+        bonds = torch.zeros((0, V.BOND_DIM), device=dev)
+    return GraphBatch(store['atoms'][a_idx].float(), edges, bonds, gi, sizes, len(ids))
+
+
+def graph_store(mols, device):
+    ac, ec = torch.as_tensor(mols['atom_cnt']), torch.as_tensor(mols['edge_cnt'])
+    return dict(atoms=torch.as_tensor(mols['atoms']).to(device), edges=torch.as_tensor(mols['edges']).to(device),
+                bonds=torch.as_tensor(mols['bonds']).to(device), atom_cnt=ac.long().to(device),
+                edge_cnt=ec.long().to(device), atom_off=(ac.cumsum(0) - ac).long().to(device),
+                edge_off=(ec.cumsum(0) - ec).long().to(device))
+
+
+class EncoderBlock(nn.Module):
+    """Pre-LN Transformer block with SDPA pairwise attention bias and SwiGLU FFN (as spec2mol_r_model)."""
+
+    def __init__(self, width, heads, ffn_dim, dropout):
+        super().__init__()
+        self.heads, self.head_dim, self.dropout = heads, width // heads, dropout
+        self.norm1 = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.out = nn.Linear(width, width)
+        self.norm2 = nn.LayerNorm(width)
+        self.w12 = nn.Linear(width, 2 * ffn_dim)
+        self.w3 = nn.Linear(ffn_dim, width)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, attn_mask):
+        h = self.norm1(x)
+        b, s, d = h.shape
+        q, k, v = self.qkv(h).view(b, s, 3, self.heads, self.head_dim).unbind(2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask,
+                                           dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.drop(self.out(a.transpose(1, 2).reshape(b, s, d)))
+        g, u = self.w12(self.norm2(x)).chunk(2, dim=-1)
+        return x + self.drop(self.w3(self.drop(F.silu(g) * u)))
+
+
+class BondMessageBlock(nn.Module):
+    def __init__(self, width, dropout):
+        super().__init__()
+        self.norm = nn.LayerNorm(width)
+        self.message = nn.Sequential(nn.Linear(2 * width, width), nn.SiLU(), nn.Linear(width, width))
+        self.update = nn.Sequential(nn.Linear(2 * width, 2 * width), nn.SiLU(), nn.Linear(2 * width, width))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, h, edge_h, edges):
+        src, dst = edges
+        x = self.norm(h)
+        msg = self.message(torch.cat([x[src], edge_h], -1))
+        agg = h.new_zeros(h.shape).index_add(0, dst, msg.to(h.dtype))
+        deg = h.new_zeros(len(h)).index_add(0, dst, h.new_ones(len(dst)))
+        agg = agg / deg.clamp_min(1).sqrt()[:, None]
+        return h + self.drop(self.update(torch.cat([x, agg], -1)))
+
+
+def fourier(x, w):
+    a = x.unsqueeze(-1) * w
+    return torch.cat([a.sin(), a.cos()], -1)
+
+
+class HybridV2(nn.Module):
+    def __init__(self, size='M', nb=V.NB, dropout=0.1, fp_bit_dropout=0.1, nfreq=20, npair_freq=12, cond_dim=64,
+                 graph_depth=4, peak_freq=12):
+        super().__init__()
+        c = SIZES[size]
+        self.cfg = dict(size=size, nb=nb, dropout=dropout, fp_bit_dropout=fp_bit_dropout, nfreq=nfreq,
+                        npair_freq=npair_freq, cond_dim=cond_dim, graph_depth=graph_depth, peak_freq=peak_freq)
+        w, g, fw = c['width'], c['graph_width'], c['fp_width']
+        self.nb, self.heads, self.fp_bit_dropout = nb, c['heads'], fp_bit_dropout
+        self.register_buffer('w', 2 * math.pi / torch.logspace(math.log10(1000.0), math.log10(0.1), nfreq))
+        self.register_buffer('wp', 2 * math.pi / torch.logspace(math.log10(1000.0), math.log10(0.1), npair_freq))
+        self.register_buffer('wq', 2 * math.pi / torch.logspace(math.log10(1000.0), math.log10(0.5), peak_freq))
+        # ---- spectrum tower
+        self.peak = nn.Sequential(nn.Linear(8 + 4 * nfreq, w), nn.GELU(), nn.Linear(w, w))
+        self.pair_bias = nn.Sequential(nn.Linear(4 + 2 * npair_freq, 32), nn.SiLU(), nn.Linear(32, c['heads']))
+        self.meta = nn.Sequential(nn.Linear(NMETA, w), nn.GELU(), nn.Linear(w, w))
+        self.adduct = nn.Embedding(V.NADD, w)          # row 0 = UNKNOWN_ADDUCT
+        self.adduct_peak = nn.Embedding(V.NADD, w)
+        self.unk_ce = nn.Parameter(torch.zeros(w))     # UNKNOWN_CE token (spectrum side)
+        self.cls = nn.Parameter(torch.zeros(w))
+        self.blocks = nn.ModuleList([EncoderBlock(w, c['heads'], c['ffn_dim'], dropout) for _ in range(c['layers'])])
+        self.norm = nn.LayerNorm(w)
+        self.z1_head = nn.Linear(w, E1)
+        self.z2_head = nn.Linear(w, E2)
+        self.fp_head = nn.Linear(w, nb)
+        # ---- molecule tower
+        self.atom_in = nn.Linear(V.ATOM_DIM, g)
+        self.bond_in = nn.Linear(V.BOND_DIM, g)
+        self.gnn = nn.ModuleList([BondMessageBlock(g, dropout) for _ in range(graph_depth)])
+        self.jk = nn.Linear((graph_depth + 1) * g, g)
+        self.jk_norm = nn.LayerNorm(g)
+        self.att_gate = nn.Linear(g, 1)
+        self.fp_mlp = nn.Sequential(nn.Linear(nb, fw), nn.SiLU(), nn.Linear(fw, fw))
+        # ---- (adduct, CE) FiLM, applied right before the projection heads
+        self.cond_adduct = nn.Embedding(V.NADD, cond_dim)  # row 0 = UNKNOWN_ADDUCT
+        self.cond_ce = nn.Linear(8, cond_dim)
+        self.unk_ce_cond = nn.Parameter(torch.zeros(cond_dim))  # UNKNOWN_CE token (molecule side)
+        self.register_buffer('wce', 2 * math.pi / torch.tensor([400., 200., 100., 50.]))
+        self.film = nn.Linear(cond_dim, 4 * g)
+        nn.init.zeros_(self.film.weight); nn.init.zeros_(self.film.bias)
+        self.e1_head = nn.Sequential(nn.Linear(2 * g + fw, 256), nn.SiLU(), nn.Linear(256, E1))
+        self.e2_head = nn.Sequential(nn.Linear(2 * g, 256), nn.SiLU(), nn.Linear(256, E2))
+        self.e3_head = nn.Sequential(nn.Linear(2 * g, 128), nn.SiLU(), nn.Linear(128, E3))
+        # ---- peak-query decoder
+        self.q_adduct = nn.Embedding(V.NADD, 8)
+        self.peak_dec = nn.Sequential(nn.Linear(E3 + 4 * peak_freq + 4 + 8, 256), nn.SiLU(), nn.Linear(256, 1))
+
+    # ------------------------------------------------------------------ spectrum side
+    @staticmethod
+    def make_meta(prec, ce, ce_known, pol, inst, n_peaks):
+        """[prec/1000, CE/100, CE known, polarity, mass defect, instrument one-hot(4), peak richness]."""
+        ce = torch.where(ce_known > 0, ce, torch.zeros_like(ce))
+        oh = F.one_hot(inst.long().clamp(0, 3), 4).to(prec.dtype)
+        return torch.cat([torch.stack([prec / 1000, ce / 100, ce_known, pol, prec % 1.0], -1), oh,
+                          (n_peaks.to(prec.dtype) / V.MAXP)[:, None]], -1)
+
+    def peak_features(self, x, prec):
+        mz, it = x[..., 0], x[..., 1]
+        valid = (mz > 0).to(mz.dtype)
+        p = prec[:, None].clamp_min(1e-3).expand_as(mz)
+        loss = (p - mz).clamp_min(0.0) * valid
+        tic = it / it.sum(1, keepdim=True).clamp_min(1e-6) * valid
+        base = torch.stack([mz / 1000.0, it.sqrt(), torch.log1p(100.0 * it) / math.log(101.0), tic, loss / 1000.0,
+                            (mz / p).clamp(0.0, 1.05) * valid, (mz - mz.round()) * valid,
+                            (loss - loss.round()) * valid], -1)
+        a = torch.stack([mz, loss], -1).unsqueeze(-1) * self.w
+        vm = valid.unsqueeze(-1)
+        return torch.cat([base, a.sin().flatten(2) * vm, a.cos().flatten(2) * vm], -1)
+
+    def pair_features(self, x):
+        mz = x[..., 0]
+        d = mz[:, :, None] - mz[:, None, :]
+        ad = d.abs()
+        base = torch.stack([ad / 1000.0, torch.log1p(ad) / math.log(1001.0), d / 1000.0, ad - ad.round()], -1)
+        ang = ad.unsqueeze(-1) * self.wp
+        return torch.cat([base, ang.sin(), ang.cos()], -1)
+
+    def encode_spectra(self, x, lengths, meta, adduct):
+        """x [B, P, 2] (m/z, rel. intensity); meta from make_meta; adduct id (0 = UNKNOWN) -> (z1, z2, fp_logits)."""
+        prec = meta[:, 0] * 1000.0
+        tok = self.peak(self.peak_features(x, prec)) + self.adduct_peak(adduct)[:, None]
+        ce_unknown = (meta[:, 2] <= 0).to(tok.dtype)[:, None, None]
+        cls = self.cls.expand(len(x), 1, -1) + self.meta(meta)[:, None] + self.adduct(adduct)[:, None] \
+            + ce_unknown * self.unk_ce
+        tok = torch.cat([cls, tok], 1)
+        b, s = tok.shape[:2]
+        bias = tok.new_zeros(b, self.heads, s, s)
+        bias[:, :, 1:, 1:] = self.pair_bias(self.pair_features(x)).permute(0, 3, 1, 2).to(tok.dtype)
+        pad = torch.arange(s, device=x.device)[None] > lengths[:, None]
+        bias = bias.masked_fill(pad[:, None, None, :], float('-inf'))
+        for blk in self.blocks:
+            tok = blk(tok, bias)
+        h = self.norm(tok[:, 0])
+        return F.normalize(self.z1_head(h), dim=-1), F.normalize(self.z2_head(h), dim=-1), self.fp_head(h)
+
+    # ------------------------------------------------------------------ molecule side
+    def mol_backbone(self, g):
+        """Condition-free pooled GNN state [N, 2*graph_width] = (attention pool, mean pool) of the JK node states."""
+        h, e = self.atom_in(g.atoms), self.bond_in(g.bonds)
+        hs = [h]
+        for layer in self.gnn:
+            h = layer(h, e, g.edges)
+            hs.append(h)
+        h = self.jk_norm(self.jk(torch.cat(hs, -1)))
+        idx = g.graph_index
+        logit = self.att_gate(h).squeeze(-1).float()
+        mx = torch.full((g.num_graphs,), -1e30, device=h.device).scatter_reduce(0, idx, logit, 'amax')
+        w = (logit - mx[idx]).exp()
+        den = torch.zeros(g.num_graphs, device=h.device).index_add(0, idx, w)
+        w = (w / den[idx].clamp_min(1e-12)).to(h.dtype)
+        att = h.new_zeros(g.num_graphs, h.shape[-1]).index_add(0, idx, w[:, None] * h)
+        mean = h.new_zeros(g.num_graphs, h.shape[-1]).index_add(0, idx, h) / g.sizes.to(h.dtype).clamp_min(1)[:, None]
+        return torch.cat([att, mean], -1)
+
+    def fp_features(self, fp):
+        fp = fp.float()
+        if self.training and self.fp_bit_dropout > 0:
+            fp = F.dropout(fp, self.fp_bit_dropout, training=True) * (1 - self.fp_bit_dropout)
+        return self.fp_mlp(fp)
+
+    def condition(self, adduct, ce, ce_known):
+        ce = torch.where(ce_known > 0, ce, torch.zeros_like(ce))
+        ce_feat = self.cond_ce(torch.cat([fourier(ce, self.wce)], -1))
+        known = (ce_known > 0).to(ce_feat.dtype)[:, None]
+        return self.cond_adduct(adduct) + known * ce_feat + (1 - known) * self.unk_ce_cond
+
+    def mol_heads(self, hg, hf, cond):
+        """hg [..., 2g], hf [..., fw] (or None), cond broadcastable [..., C] -> (e1 or None, e2, e3)."""
+        gamma, beta = self.film(cond).chunk(2, -1)
+        hc = hg * (1 + gamma) + beta
+        e2 = F.normalize(self.e2_head(hc), dim=-1)
+        e3 = F.normalize(self.e3_head(hc), dim=-1)
+        e1 = None
+        if hf is not None:
+            e1 = F.normalize(self.e1_head(torch.cat([hc, hf.expand(*hc.shape[:-1], hf.shape[-1])], -1)), dim=-1)
+        return e1, e2, e3
+
+    # ------------------------------------------------------------------ peak-query decoder
+    def peak_decode(self, e3, mz, prec, ce, ce_known, adduct):
+        """e3 [B, K, E3] or [B, E3]; mz [B, Q]; prec/ce/ce_known/adduct [B] -> predicted log(1 + intensity%) [B, (K,) Q]."""
+        nl = (prec[:, None] - mz).clamp_min(0)
+        ce = torch.where(ce_known > 0, ce, torch.zeros_like(ce))
+        q = torch.cat([fourier(mz, self.wq), fourier(nl, self.wq),
+                       torch.stack([mz / 1000, nl / 1000, (ce / 100)[:, None].expand_as(mz),
+                                    ce_known[:, None].expand_as(mz)], -1),
+                       self.q_adduct(adduct)[:, None].expand(-1, mz.shape[1], -1)], -1)  # [B, Q, dq]
+        if e3.dim() == 3:
+            k = e3.shape[1]
+            q = q[:, None].expand(-1, k, -1, -1)
+            e = e3[:, :, None].expand(-1, -1, mz.shape[1], -1)
+        else:
+            e = e3[:, None].expand(-1, mz.shape[1], -1)
+        return self.peak_dec(torch.cat([e, q], -1)).squeeze(-1)
+
+
+def n_params(model, prefix=None):
+    return sum(p.numel() for n, p in model.named_parameters() if prefix is None or n.startswith(prefix))
