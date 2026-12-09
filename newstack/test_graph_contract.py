@@ -224,6 +224,49 @@ class ContractTest(unittest.TestCase):
         self.assertLess(round(float(e2[0] @ e2[1]), 6), 1.0)
         self.assertLess(round(float(e3[0] @ e3[1]), 6), 1.0)
 
+    def test_sorted_chunked_attention_equivalence(self):
+        """Many size-sorted chunks == one whole-batch chunk (forward and backward), batch order preserved."""
+        from hybrid_v2 import plan_chunks
+        ids = torch.tensor([3, 0, 2, 1, 3, 2, 0, 1])                    # mixed sizes, repeated molecules
+        torch.manual_seed(0)
+        net = HybridV2('S').eval()
+        g = batch_from_store(self.store, ids)
+        self.assertGreater(len(plan_chunks(g.sizes, 300, 4)), 2)
+        out = {}
+        for tag, (budget, cap) in {'one': (1 << 30, 1 << 30), 'many': (300, 4)}.items():
+            net.zero_grad()
+            net.attn_budget, net.attn_chunk = budget, cap
+            hg = net.mol_backbone(g)
+            hg.pow(2).sum().backward()
+            out[tag] = (hg.detach(), net.gps[0].qkv.weight.grad.clone(), net.rw_in.weight.grad.clone())
+        for a, b in zip(out['one'], out['many']):
+            self.assertTrue(torch.allclose(a, b, atol=1e-4, rtol=1e-4), float((a - b).abs().max()))
+
+    def test_chunking_stress_230_atom_tail(self):
+        """2,048 graphs incl. four 230-atom molecules: chunk cost stays within budget, tail chunks shrink,
+        forward + backward run cleanly."""
+        from hybrid_v2 import plan_chunks
+        smi = SMILES + ['C' * 230]
+        store, _ = make_store(smi)
+        big = len(smi) - 1
+        ids = torch.tensor([i % len(SMILES) for i in range(2044)] + [big] * 4)
+        ids = ids[torch.randperm(len(ids), generator=torch.Generator().manual_seed(0))]
+        torch.manual_seed(0)
+        net = HybridV2('M').train()
+        g = batch_from_store(store, ids)
+        self.assertEqual(int(g.sizes.max()), 230)
+        chunks = plan_chunks(g.sizes, net.attn_budget, net.attn_chunk)
+        cost = [len(c) * int(g.sizes[c].max()) ** 2 for c in chunks]
+        self.assertLessEqual(max(cost), net.attn_budget)
+        self.assertEqual(sorted(torch.cat(chunks).tolist()), list(range(len(ids))))
+        self.assertLess(len(chunks[-1]), len(chunks[0]))                 # tail chunk holds only the big molecules
+        self.assertLessEqual(len(chunks[-1]), net.attn_budget // 230 ** 2)
+        hg = net.mol_backbone(g)
+        c = net.condition(torch.zeros(len(ids), dtype=torch.long), torch.zeros(len(ids)), torch.zeros(len(ids)))
+        _, e2, e3 = net.mol_heads(hg, None, c)
+        (e2.sum() + e3.sum()).backward()
+        self.assertTrue(torch.isfinite(net.gps[0].qkv.weight.grad).all())
+
     def test_fp_bias_init_and_tau_cap(self):
         bits = torch.zeros(10, V.NB)
         bits[:3, 0] = 1

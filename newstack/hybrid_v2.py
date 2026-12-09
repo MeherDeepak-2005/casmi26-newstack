@@ -112,48 +112,84 @@ RW_STEPS, SPD_MAX = 16, 16          # RWSE walk lengths 1..16; SPD buckets 0..16
 
 
 @torch.no_grad()
-def dense_structure(g):
-    """Per-graph dense structure for a GraphBatch: node -> (graph, slot), RWSE [n_atoms, 16] (fp32),
-    shortest-path distance buckets [G, N, N] (long, 0..17)."""
+def chunk_structure(g, gids, slot, rwse_out=None):
+    """Dense structure for the graphs `gids` of GraphBatch g, padded to their own max size:
+    returns dict(nidx = flat node ids of the chunk, lg/sl = (chunk-local graph, slot) per node, dist [b, n, n] SPD
+    buckets 0..17, valid [b, n]) and the chunk's RWSE [len(nidx), 16] (fp32)."""
     dev = g.atoms.device
-    sizes = g.sizes
-    n = int(sizes.max()) if g.num_graphs else 1
-    start = sizes.cumsum(0) - sizes
-    slot = torch.arange(len(g.graph_index), device=dev) - start[g.graph_index]
+    b = len(gids)
+    sizes = g.sizes[gids]
+    n = int(sizes.max())
+    lg_of = torch.full((g.num_graphs,), -1, dtype=torch.long, device=dev)
+    lg_of[gids] = torch.arange(b, device=dev)
+    node_lg = lg_of[g.graph_index]
+    nidx = (node_lg >= 0).nonzero().squeeze(1)
+    lg, sl = node_lg[nidx], slot[nidx]
     with torch.autocast(device_type=dev.type, enabled=False):
-        A = torch.zeros(g.num_graphs, n, n, device=dev)
+        A = torch.zeros(b, n, n, device=dev)
         if g.edges.shape[1]:
             src, dst = g.edges
-            gs = g.graph_index[src]
-            A[gs, slot[src], slot[dst]] = 1.0
-            A[gs, slot[dst], slot[src]] = 1.0
-        deg = A.sum(-1, keepdim=True)
-        P = A / deg.clamp_min(1)
+            el = node_lg[src]
+            m = el >= 0
+            src, dst, el = src[m], dst[m], el[m]
+            A[el, slot[src], slot[dst]] = 1.0
+            A[el, slot[dst], slot[src]] = 1.0
+        P = A / A.sum(-1, keepdim=True).clamp_min(1)
         rw, Pk = [], P
         for _ in range(RW_STEPS):
             rw.append(torch.diagonal(Pk, dim1=-2, dim2=-1))
             Pk = Pk @ P
-        rwse = torch.stack(rw, -1)[g.graph_index, slot]                     # [n_atoms, 16]
-        eye = torch.eye(n, device=dev, dtype=torch.bool).expand(g.num_graphs, n, n)
-        dist = torch.full((g.num_graphs, n, n), SPD_MAX + 1, device=dev, dtype=torch.long)
+        rwse = torch.stack(rw, -1)[lg, sl]
+        eye = torch.eye(n, device=dev, dtype=torch.bool).expand(b, n, n)
+        dist = torch.full((b, n, n), SPD_MAX + 1, device=dev, dtype=torch.long)
         dist[eye] = 0
         reach = eye.float()
         for k in range(1, SPD_MAX + 1):
             new = (reach @ A + reach) > 0
             dist[new & (reach == 0)] = k
             reach = new.float()
-    valid = torch.arange(n, device=dev)[None] < sizes[:, None]           # [G, N]
-    return slot, rwse, dist, valid
+    valid = torch.arange(n, device=dev)[None] < sizes[:, None]
+    return dict(nidx=nidx, lg=lg, sl=sl, dist=dist, valid=valid), rwse
+
+
+@torch.no_grad()
+def plan_chunks(sizes, budget, max_graphs):
+    """Sort graphs by atom count and cut greedy chunks with len(chunk) * max_atoms(chunk)^2 <= budget
+    (a single over-budget graph gets its own chunk). Returns a list of graph-index tensors."""
+    order = torch.argsort(sizes, stable=True)
+    s = sizes[order].tolist()
+    chunks, start = [], 0
+    for i, m in enumerate(s):
+        if i > start and ((i - start + 1) * m * m > budget or i - start + 1 > max_graphs):
+            chunks.append(order[start:i])
+            start = i
+    chunks.append(order[start:])
+    return chunks
+
+
+def graph_slots(g):
+    start = g.sizes.cumsum(0) - g.sizes
+    return torch.arange(len(g.graph_index), device=g.atoms.device) - start[g.graph_index]
+
+
+@torch.no_grad()
+def dense_structure(g):
+    """Whole batch as one chunk: (slot, RWSE [n_atoms, 16], SPD buckets [G, N, N], valid [G, N])."""
+    slot = graph_slots(g)
+    st, rwse = chunk_structure(g, torch.arange(g.num_graphs, device=g.atoms.device), slot)
+    out = torch.empty_like(rwse)
+    out[st['nidx']] = rwse
+    return slot, out, st['dist'], st['valid']
 
 
 class GlobalAttnBlock(nn.Module):
     """GraphGPS global branch: pre-LN multi-head self-attention over all atoms of each molecule with a learnable
-    shortest-path-distance bias, then a SwiGLU FFN. Attention is chunked over graphs to bound memory."""
+    shortest-path-distance bias, then a SwiGLU FFN. Runs per size-sorted chunk (each padded to its own max)."""
 
-    def __init__(self, width, heads, dropout, spd_emb, chunk=512):
+    def __init__(self, width, heads, dropout, spd_emb):
         super().__init__()
-        self.heads, self.hd, self.dropout, self.chunk = heads, width // heads, dropout, chunk
-        self.spd_emb = spd_emb                     # shared nn.Embedding(SPD_MAX + 2, heads)
+        self.heads, self.hd, self.dropout = heads, width // heads, dropout
+        self.spd_emb = spd_emb                     # nn.Embedding(SPD_MAX + 2, heads)
         self.norm1 = nn.LayerNorm(width)
         self.qkv = nn.Linear(width, 3 * width)
         self.out = nn.Linear(width, width)
@@ -162,22 +198,21 @@ class GlobalAttnBlock(nn.Module):
         self.w3 = nn.Linear(width, width)
         self.drop = nn.Dropout(dropout)
 
-    def attend(self, h, g, slot, dist, valid):
-        G, n = valid.shape
-        xn = self.norm1(h)                         # autocast may return fp32 here while h is bf16
-        x = xn.new_zeros(G, n, xn.shape[-1])
-        x[g.graph_index, slot] = xn
+    def attend(self, h, structs, inv):
+        """h [n_atoms, w] in batch order; structs from chunk_structure; inv = inverse of cat(nidx)."""
         outs = []
-        for s in range(0, G, self.chunk):
-            xs, ds, vs = x[s:s + self.chunk], dist[s:s + self.chunk], valid[s:s + self.chunk]
-            b = len(xs)
-            q, k, v = self.qkv(xs).view(b, n, 3, self.heads, self.hd).unbind(2)
-            bias = self.spd_emb(ds).permute(0, 3, 1, 2).to(q.dtype)          # [b, H, n, n]
-            bias = bias.masked_fill(~vs[:, None, None, :], float('-inf'))
+        for st in structs:
+            xn = self.norm1(h[st['nidx']])            # autocast may return fp32 here while h is bf16
+            b, n = st['valid'].shape
+            x = xn.new_zeros(b, n, xn.shape[-1])
+            x[st['lg'], st['sl']] = xn
+            q, k, v = self.qkv(x).view(b, n, 3, self.heads, self.hd).unbind(2)
+            bias = self.spd_emb(st['dist']).permute(0, 3, 1, 2).to(q.dtype)
+            bias = bias.masked_fill(~st['valid'][:, None, None, :], float('-inf'))
             a = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                                attn_mask=bias, dropout_p=self.dropout if self.training else 0.0)
-            outs.append(self.out(a.transpose(1, 2).reshape(b, n, -1)))
-        return torch.cat(outs)[g.graph_index, slot]
+            outs.append(self.out(a.transpose(1, 2).reshape(b, n, -1))[st['lg'], st['sl']])
+        return torch.cat(outs)[inv]                    # back to batch order
 
     def ffn(self, h):
         a, u = self.w12(self.norm2(h)).chunk(2, -1)
@@ -191,12 +226,13 @@ def fourier(x, w):
 
 class HybridV2(nn.Module):
     def __init__(self, size='M', nb=V.NB, dropout=0.1, fp_bit_dropout=0.1, nfreq=20, npair_freq=12, cond_dim=64,
-                 graph_depth=4, peak_freq=12, pool_max=True, graph_heads=8, attn_chunk=512, pool_ln=False):
+                 graph_depth=4, peak_freq=12, pool_max=True, graph_heads=8, attn_chunk=2048, pool_ln=False,
+                 attn_budget=1 << 19):
         super().__init__()
         c = SIZES[size]
         self.cfg = dict(size=size, nb=nb, dropout=dropout, fp_bit_dropout=fp_bit_dropout, nfreq=nfreq,
                         npair_freq=npair_freq, cond_dim=cond_dim, graph_depth=graph_depth, peak_freq=peak_freq,
-                        pool_max=pool_max, graph_heads=graph_heads, attn_chunk=attn_chunk,
+                        pool_max=pool_max, graph_heads=graph_heads, attn_chunk=attn_chunk, attn_budget=attn_budget,
                         pool_ln=pool_ln)
         w, g, fw = c['width'], c['graph_width'], c['fp_width']
         self.nb, self.heads, self.fp_bit_dropout = nb, c['heads'], fp_bit_dropout
@@ -222,8 +258,11 @@ class HybridV2(nn.Module):
         self.rw_in = nn.Linear(RW_STEPS, g)
         self.gnn = nn.ModuleList([BondMessageBlock(g, dropout) for _ in range(graph_depth)])
         # GraphGPS: global SPD-biased self-attention branch in every layer (one SPD bias table per layer)
-        self.gps = nn.ModuleList([GlobalAttnBlock(g, graph_heads, dropout, nn.Embedding(SPD_MAX + 2, graph_heads),
-                                                  attn_chunk) for _ in range(graph_depth)])
+        self.gps = nn.ModuleList([GlobalAttnBlock(g, graph_heads, dropout, nn.Embedding(SPD_MAX + 2, graph_heads))
+                                  for _ in range(graph_depth)])
+        # size-sorted attention chunks: len(chunk) * max_atoms(chunk)^2 <= attn_budget, at most attn_chunk graphs
+        # (2^19: ~6 chunks per B64xK32 step, padded attention cells 15.8M -> 2.7M vs 1.9M unpadded)
+        self.attn_budget, self.attn_chunk = attn_budget, attn_chunk
         self.jk = nn.Linear((graph_depth + 1) * g, g)
         self.jk_norm = nn.LayerNorm(g)
         self.att_gate = nn.Linear(g, 1)
@@ -300,11 +339,20 @@ class HybridV2(nn.Module):
     # ------------------------------------------------------------------ molecule side
     def mol_backbone(self, g):
         """Condition-free pooled GraphGPS state [N, pool_dim] = BN(attention pool, mean pool[, max pool]) of the JK node states."""
-        slot, rwse, dist, valid = dense_structure(g)
+        slot = graph_slots(g)
+        structs, rw = [], []
+        for gids in plan_chunks(g.sizes, self.attn_budget, self.attn_chunk):
+            st, r = chunk_structure(g, gids, slot)
+            structs.append(st)
+            rw.append(r)
+        perm = torch.cat([st['nidx'] for st in structs])
+        inv = torch.empty_like(perm)
+        inv[perm] = torch.arange(len(perm), device=perm.device)
+        rwse = torch.cat(rw)[inv]
         h, e = self.atom_in(g.atoms) + self.rw_in(rwse), self.bond_in(g.bonds)
         hs = [h]
         for layer, glob in zip(self.gnn, self.gps):
-            h = layer(h, e, g.edges) + glob.drop(glob.attend(h, g, slot, dist, valid)).to(h.dtype)  # local MPNN + global
+            h = layer(h, e, g.edges) + glob.drop(glob.attend(h, structs, inv)).to(h.dtype)  # local MPNN + global
             h = glob.ffn(h)
             hs.append(h)
         h = self.jk_norm(self.jk(torch.cat(hs, -1)))
