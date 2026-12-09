@@ -24,6 +24,8 @@ ALIASES = {
     'M-H': '[M-H]-', 'M-H2O-H': '[M-H2O-H]-', 'M-H-H2O': '[M-H2O-H]-', 'M+FA-H': '[M+CH2O2-H]-',
     'M+FA': '[M+CH2O2-H]-', 'M+HCOO': '[M+CH2O2-H]-', 'M+CH2O2-H': '[M+CH2O2-H]-',
     'M+HCOOH-H': '[M+CH2O2-H]-', 'M+HCOO-': '[M+CH2O2-H]-', 'M+Cl': '[M+Cl]-',
+    'M+H4N': '[M+NH4]+', 'M-HO': '[M-H2O+H]+', 'M-H3O2': '[M-2H2O+H]+', 'M+CH2O2': '[M+CH2O2-H]-',
+    'M-H3O': '[M-H2O-H]-',
 }
 GNPS_EXCLUDE = re.compile(r'NIST|SUSPECT|PROPOGATED|PROPAGATED|BILE-ACID-MODIFICATIONS|MULTIPLEX-SYNTHESIS|'
                           r'^MASSBANK|^MONA$|^RESPECT$|^HMDB$|DEREPLICATOR|MASSQL|^BMDMS-NP$|^MSNLIB', re.I)
@@ -167,6 +169,27 @@ def parse_multims2(path):
                   inchikey=h.get('INCHIAUX'))
 
 
+TIMS_LIBS = ('plasma_spikein_internal_lib', 'plant_natural_products_spikein_extracted', 'reframe_spikein_lib')
+TIMS_LIB = 'tims/data_clean_tmp/library_spectra/all_sorted_library_spectra.parquet'
+
+
+def parse_tims(R):
+    """Only the timsTOF spike-in libraries; the nist23 rows of this file are never read (NIST is banned)."""
+    smap = json.loads((R / 'tims/data_clean_tmp/cache/inchikey_smiles_map.json').read_text())
+    t = pq.read_table(R / TIMS_LIB, filters=[('ingest_lib', 'in', list(TIMS_LIBS))],
+                      columns=['inchikey_2d', 'ingest_lib', 'instrument_type', 'normalized_adduct', 'normalized_mzs',
+                               'normalized_intensities', 'precursor_mz', '__index_level_0__'])
+    d = t.to_pydict()
+    for i in range(t.num_rows):
+        assert 'nist' not in d['ingest_lib'][i].lower()
+        ik = d['inchikey_2d'][i] or ''
+        smi = smap.get(ik) or smap.get(ik[:14]) or next((v for k, v in smap.items() if k[:14] == ik[:14]), None) \
+            if ik else None
+        mz, it = json.loads(d['normalized_mzs'][i]), json.loads(d['normalized_intensities'][i])
+        yield rec('tims_bench', TIMS_LIB, d['__index_level_0__'][i], smi, None, d['normalized_adduct'][i],
+                  fnum(d['precursor_mz'][i]), mz, it, None, 'timsTOF', lib=d['ingest_lib'][i], inchikey=ik)
+
+
 def parse_gnps(path):
     with open(path, 'rb') as fh:
         for off, h, pk in iter_text_records(fh, mgf=True):
@@ -268,6 +291,8 @@ def main():
             gens.append((src, (lambda f=f, src=src: parse_msp(f, src))))
     if 'gnps' in want and (R / 'gnps_all_noprop.mgf').exists():
         gens.append(('gnps', lambda: parse_gnps(R / 'gnps_all_noprop.mgf')))
+    if 'tims_bench' in want and (R / TIMS_LIB).exists():
+        gens.append(('tims_bench', lambda: parse_tims(R)))
 
     rep = collections.OrderedDict()
     recs = []
@@ -448,7 +473,11 @@ def spot(r, R):
     """Re-reads the raw record by its stored location and compares it with the ingested row."""
     lines = [f"### {r['source']} {r['raw_file']} loc={r['loc']} ik14={r['ik14']} np={r['is_np']} adduct={r['adduct']} "
              f"pmz={r['precursor_mz']} ppm={r['ppm']:.2f} ce_ev={r['ce']} peaks={len(r['mzs'])}"]
-    if r['source'] == 'msnlib':
+    if r['source'] == 'tims_bench':
+        t = pq.read_table(R / TIMS_LIB, filters=[('__index_level_0__', '=', int(r['loc']))]).to_pylist()[0]
+        mz, it = json.loads(t['normalized_mzs']), json.loads(t['normalized_intensities'])
+        raw_hdr = f"RAW ik={t['inchikey_2d']} lib={t['ingest_lib']} adduct={t['normalized_adduct']} pmz={t['precursor_mz']}"
+    elif r['source'] == 'msnlib':
         t = pq.read_table(R / 'msnlib_ms2.parquet', filters=[('identifier', '=', r['loc'])]).to_pylist()[0]
         mz = [float(v) for v in t['mzs'].split(',') if v]; it = [float(v) for v in t['intensities'].split(',') if v]
         raw_hdr = f"RAW smiles={t['smiles']} adduct={t['adduct']} pmz={t['precursor_mz']} ce={t['collision_energy']} spectype={t['spectype']}"
