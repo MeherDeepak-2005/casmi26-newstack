@@ -214,6 +214,39 @@ def forward_terms(net, lp, D, batch, gen, cfg):
     return parts, dict(s_fp=s_fp, s1=s1, s2=s2, valid=valid)
 
 
+@torch.no_grad()
+def bn_warm(net, D, n_batches=64, bs=512, seed=0):
+    """Fill pool_bn running stats from random training molecules (cumulative average) before step 1."""
+    was = net.training
+    bn = net.pool_bn
+    bn.reset_running_stats()
+    mom, bn.momentum = bn.momentum, None
+    net.train()
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.as_tensor(D.train_ids)
+    wh = net.pool_whiten
+    batches = [ids[torch.randint(len(ids), (bs,), generator=g)].to(D.fp.device) for _ in range(n_batches)]
+    if hasattr(wh, 'fit'):
+        wh.eval()                                  # BN statistics first, whitening untouched
+    for b in batches:
+        net.mol_backbone(batch_from_store(D.g, b))
+    bn.momentum = mom
+    if hasattr(wh, 'fit'):                         # then fit ZCA on the BN-normalised pooled state
+        net.eval()
+        h = torch.cat([wh_in(net, D, b) for b in batches[:16]])
+        wh.fit(h)
+    net.train(was)
+
+
+def wh_in(net, D, b):
+    """Pooled state after BN, before whitening (eval-mode BN)."""
+    wh, net.pool_whiten = net.pool_whiten, torch.nn.Identity()
+    try:
+        return net.mol_backbone(batch_from_store(D.g, b))
+    finally:
+        net.pool_whiten = wh
+
+
 def trunk_params(net):
     return [p for n, p in net.named_parameters() if n.startswith(TRUNK) or n in TRUNK_EXACT]
 
@@ -329,6 +362,8 @@ def main():
     ap.add_argument('--siblings', default='')
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--size', default='M')
+    ap.add_argument('--no-pool-max', action='store_true')
+    ap.add_argument('--no-pool-whiten', action='store_true')
     ap.add_argument('--steps', type=int, default=200)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--list', type=int, default=32)
@@ -357,12 +392,14 @@ def main():
     terms = set(a.terms.replace('base', 'list_res,fp,global_').split(','))
     cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms, fp_bce_w=a.fp_bce_w, fp_tan_w=a.fp_tan_w)
     weights = dict(LS.WEIGHTS, fp=a.w_fp, peak=a.w_peak)
-    net = HybridV2(a.size).to(dev)
+    net = HybridV2(a.size, pool_max=not a.no_pool_max, pool_whiten=not a.no_pool_whiten).to(dev)
     np_ids = torch.as_tensor(D.tiers[0], device=dev)
     fp_bias = LS.np_logodds_bias(D.fp[np_ids])
     if not a.no_fp_bias_init:
         with torch.no_grad():
             net.fp_head.bias.copy_(fp_bias)
+    bn_warm(net, D)
+    init_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     lp = LS.LossParams().to(dev)
     wrap = Trainable(net, lp)
     opt = build_optimizer(wrap, lr=a.lr, fused=dev.type == 'cuda')
@@ -425,6 +462,7 @@ def main():
     if D.v3:
         v3q = [int(q) for q in list(D.v3)[:a.eval_n]]
         v3_res, _ = evaluate(net, D, v3q, D.v3, calib)
+    ck['init_model'] = init_state
     torch.save(ck, a.out / 'hybrid_v2_smoke.pt')
     st = np.asarray(times[10:] or times)
     summary = dict(params_M=round(n_params(net) / 1e6, 3), size=a.size, batch=a.batch, list=a.list,

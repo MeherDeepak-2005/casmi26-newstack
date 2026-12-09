@@ -108,6 +108,45 @@ class BondMessageBlock(nn.Module):
         return h + self.drop(self.update(torch.cat([x, agg], -1)))
 
 
+class PoolWhiten(nn.Module):
+    """ZCA whitening of the pooled GNN state from detached running statistics (no gradient through the
+    statistics). Eigenvalues are floored at floor * max so near-null directions are not blown up.
+    Identity until fit() or the first refresh."""
+
+    def __init__(self, dim, momentum=0.05, floor=1e-3, refresh=25):
+        super().__init__()
+        self.momentum, self.floor, self.refresh = momentum, floor, refresh
+        self.register_buffer('mean', torch.zeros(dim))
+        self.register_buffer('cov', torch.eye(dim))
+        self.register_buffer('W', torch.eye(dim))
+        self.register_buffer('calls', torch.zeros((), dtype=torch.long))
+
+    @torch.no_grad()
+    def _solve(self):
+        ev, U = torch.linalg.eigh(self.cov.double())
+        ev = ev.clamp_min(self.floor * float(ev.max()))
+        self.W.copy_(((U / ev.sqrt()) @ U.T).float())
+
+    @torch.no_grad()
+    def fit(self, x):
+        x = x.double()
+        self.mean.copy_(x.mean(0).float())
+        self.cov.copy_(torch.cov((x - x.mean(0)).T).float())
+        self._solve()
+
+    def forward(self, x):
+        if self.training and len(x) > 1:
+            with torch.no_grad():
+                xd = x.detach().float()
+                m = xd.mean(0)
+                self.mean.lerp_(m, self.momentum)
+                self.cov.lerp_(torch.cov((xd - m).T), self.momentum)
+                self.calls += 1
+                if int(self.calls) % self.refresh == 0:
+                    self._solve()
+        return (x.float() - self.mean) @ self.W
+
+
 def fourier(x, w):
     a = x.unsqueeze(-1) * w
     return torch.cat([a.sin(), a.cos()], -1)
@@ -115,11 +154,12 @@ def fourier(x, w):
 
 class HybridV2(nn.Module):
     def __init__(self, size='M', nb=V.NB, dropout=0.1, fp_bit_dropout=0.1, nfreq=20, npair_freq=12, cond_dim=64,
-                 graph_depth=4, peak_freq=12):
+                 graph_depth=4, peak_freq=12, pool_max=True, pool_whiten=True):
         super().__init__()
         c = SIZES[size]
         self.cfg = dict(size=size, nb=nb, dropout=dropout, fp_bit_dropout=fp_bit_dropout, nfreq=nfreq,
-                        npair_freq=npair_freq, cond_dim=cond_dim, graph_depth=graph_depth, peak_freq=peak_freq)
+                        npair_freq=npair_freq, cond_dim=cond_dim, graph_depth=graph_depth, peak_freq=peak_freq,
+                        pool_max=pool_max, pool_whiten=pool_whiten)
         w, g, fw = c['width'], c['graph_width'], c['fp_width']
         self.nb, self.heads, self.fp_bit_dropout = nb, c['heads'], fp_bit_dropout
         self.register_buffer('w', 2 * math.pi / torch.logspace(math.log10(1000.0), math.log10(0.1), nfreq))
@@ -145,20 +185,29 @@ class HybridV2(nn.Module):
         self.jk = nn.Linear((graph_depth + 1) * g, g)
         self.jk_norm = nn.LayerNorm(g)
         self.att_gate = nn.Linear(g, 1)
+        self.pool_max = pool_max
+        pd = (3 if pool_max else 2) * g
+        self.pool_dim = pd
+        # cross-molecule centring of the pooled state: removes the shared component that put siblings at cos 1.0
+        self.pool_bn = nn.BatchNorm1d(pd, affine=False, momentum=0.05)
+        # per-dimension centring alone left siblings at cos ~0.997 (pooled dims strongly correlated) -> whiten
+        self.pool_whiten = PoolWhiten(pd) if pool_whiten else nn.Identity()
         self.fp_mlp = nn.Sequential(nn.Linear(nb, fw), nn.SiLU(), nn.Linear(fw, fw))
         # ---- (adduct, CE) FiLM, applied right before the projection heads
         self.cond_adduct = nn.Embedding(V.NADD, cond_dim)  # row 0 = UNKNOWN_ADDUCT
         self.cond_ce = nn.Linear(8, cond_dim)
         self.unk_ce_cond = nn.Parameter(torch.zeros(cond_dim))  # UNKNOWN_CE token (molecule side)
         self.register_buffer('wce', 2 * math.pi / torch.tensor([400., 200., 100., 50.]))
-        self.film = nn.Linear(cond_dim, 4 * g)
+        self.film = nn.Linear(cond_dim, 2 * pd)
         nn.init.zeros_(self.film.weight); nn.init.zeros_(self.film.bias)
-        self.e1_head = nn.Sequential(nn.Linear(2 * g + fw, 256), nn.SiLU(), nn.Linear(256, E1))
-        self.e2_head = nn.Sequential(nn.Linear(2 * g, 256), nn.SiLU(), nn.Linear(256, E2))
-        self.e3_head = nn.Sequential(nn.Linear(2 * g, 128), nn.SiLU(), nn.Linear(128, E3))
+        self.e1_head = nn.Sequential(nn.Linear(pd + fw, 256), nn.SiLU(), nn.Linear(256, E1))
+        self.e2_head = nn.Sequential(nn.Linear(pd, 256), nn.SiLU(), nn.Linear(256, E2, bias=False))
+        self.e3_head = nn.Sequential(nn.Linear(pd, 128), nn.SiLU(), nn.Linear(128, E3, bias=False))
         # ---- peak-query decoder
         self.q_adduct = nn.Embedding(V.NADD, 8)
-        self.peak_dec = nn.Sequential(nn.Linear(E3 + 4 * peak_freq + 4 + 8, 256), nn.SiLU(), nn.Linear(256, 2))  # (presence logit, log(1 + intensity%))
+        # strict dot-product decoder: phi(m/z, NL, CE, adduct) -> (q_pres, q_int); no direct phi -> output path
+        self.peak_q = nn.Sequential(nn.Linear(4 * peak_freq + 4 + 8, 256), nn.SiLU(), nn.Linear(256, 2 * E3))
+        self.pres_bias = nn.Parameter(torch.zeros(1))
 
     # ------------------------------------------------------------------ spectrum side
     @staticmethod
@@ -206,7 +255,7 @@ class HybridV2(nn.Module):
         for blk in self.blocks:
             tok = blk(tok, bias)
         h = self.norm(tok[:, 0])
-        return F.normalize(self.z1_head(h), dim=-1), F.normalize(self.z2_head(h), dim=-1), self.fp_head(h)
+        return F.normalize(self.z1_head(h).float(), dim=-1), F.normalize(self.z2_head(h).float(), dim=-1), self.fp_head(h)
 
     # ------------------------------------------------------------------ molecule side
     def mol_backbone(self, g):
@@ -225,7 +274,11 @@ class HybridV2(nn.Module):
         w = (w / den[idx].clamp_min(1e-12)).to(h.dtype)
         att = h.new_zeros(g.num_graphs, h.shape[-1]).index_add(0, idx, w[:, None] * h)
         mean = h.new_zeros(g.num_graphs, h.shape[-1]).index_add(0, idx, h) / g.sizes.to(h.dtype).clamp_min(1)[:, None]
-        return torch.cat([att, mean], -1)
+        parts = [att, mean]
+        if self.pool_max:
+            mx = torch.full((g.num_graphs, h.shape[-1]), -1e4, device=h.device, dtype=h.dtype)
+            parts.append(mx.scatter_reduce(0, idx[:, None].expand_as(h), h, 'amax'))
+        return self.pool_whiten(self.pool_bn(torch.cat(parts, -1).float()))
 
     def fp_features(self, fp):
         fp = fp.float()
@@ -243,11 +296,11 @@ class HybridV2(nn.Module):
         """hg [..., 2g], hf [..., fw] (or None), cond broadcastable [..., C] -> (e1 or None, e2, e3)."""
         gamma, beta = self.film(cond).chunk(2, -1)
         hc = hg * (1 + gamma) + beta
-        e2 = F.normalize(self.e2_head(hc), dim=-1)
-        e3 = F.normalize(self.e3_head(hc), dim=-1)
+        e2 = F.normalize(self.e2_head(hc).float(), dim=-1)
+        e3 = F.normalize(self.e3_head(hc).float(), dim=-1)
         e1 = None
         if hf is not None:
-            e1 = F.normalize(self.e1_head(torch.cat([hc, hf.expand(*hc.shape[:-1], hf.shape[-1])], -1)), dim=-1)
+            e1 = F.normalize(self.e1_head(torch.cat([hc, hf.expand(*hc.shape[:-1], hf.shape[-1])], -1)).float(), dim=-1)
         return e1, e2, e3
 
     # ------------------------------------------------------------------ peak-query decoder
@@ -256,18 +309,19 @@ class HybridV2(nn.Module):
         each [B, (K,) Q]."""
         nl = (prec[:, None] - mz).clamp_min(0)
         ce = torch.where(ce_known > 0, ce, torch.zeros_like(ce))
-        q = torch.cat([fourier(mz, self.wq), fourier(nl, self.wq),
-                       torch.stack([mz / 1000, nl / 1000, (ce / 100)[:, None].expand_as(mz),
-                                    ce_known[:, None].expand_as(mz)], -1),
-                       self.q_adduct(adduct)[:, None].expand(-1, mz.shape[1], -1)], -1)  # [B, Q, dq]
-        if e3.dim() == 3:
-            k = e3.shape[1]
-            q = q[:, None].expand(-1, k, -1, -1)
-            e = e3[:, :, None].expand(-1, -1, mz.shape[1], -1)
+        phi = torch.cat([fourier(mz, self.wq), fourier(nl, self.wq),
+                         torch.stack([mz / 1000, nl / 1000, (ce / 100)[:, None].expand_as(mz),
+                                      ce_known[:, None].expand_as(mz)], -1),
+                         self.q_adduct(adduct)[:, None].expand(-1, mz.shape[1], -1)], -1)  # [B, Q, dq]
+        q_pres, q_int = self.peak_q(phi).float().chunk(2, -1)                            # [B, Q, E3] each
+        e = F.normalize(e3.float(), dim=-1)
+        if e.dim() == 3:   # [B, K, E3] x [B, Q, E3] -> [B, K, Q]
+            pres = torch.einsum('bke,bqe->bkq', e, q_pres)
+            inten = torch.einsum('bke,bqe->bkq', e, q_int)
         else:
-            e = e3[:, None].expand(-1, mz.shape[1], -1)
-        out = self.peak_dec(torch.cat([e, q], -1))
-        return out[..., 0], out[..., 1]
+            pres = torch.einsum('be,bqe->bq', e, q_pres)
+            inten = torch.einsum('be,bqe->bq', e, q_int)
+        return pres + self.pres_bias, inten
 
     def peak_score(self, e3, x, lengths, prec, ce, ce_known, adduct):
         """Candidate peak agreement [B, K]: mean over observed peaks of log sigmoid(presence) - Huber(intensity)."""

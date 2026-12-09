@@ -188,6 +188,26 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(sc.shape, (2, 3))
         self.assertTrue(torch.isfinite(sc).all())
 
+    def test_pool_whiten_and_dot_decoder(self):
+        from hybrid_v2 import PoolWhiten
+        torch.manual_seed(0)
+        x = torch.randn(4000, 6) @ torch.tensor([[3., 2.9, 0, 0, 0, 0], [0, .5, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0],
+                                                  [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1], [.2, 0, 0, 0, 0, .3]])
+        w = PoolWhiten(6, floor=1e-6).eval()
+        w.fit(x)
+        c = torch.cov(w(x).T)
+        self.assertLess(float((c - torch.eye(6)).abs().max()), 0.05)  # whitened -> identity covariance
+        net = HybridV2('S').eval()
+        self.assertFalse(any(isinstance(m, torch.nn.Linear) and m.in_features > 64 + 8 and m.out_features <= 2
+                             for m in net.peak_q.modules()))          # no direct phi -> scalar output path
+        self.assertIsNone(net.e2_head[-1].bias)
+        self.assertIsNone(net.e3_head[-1].bias)
+        from hybrid_v2 import E3
+        e3 = torch.zeros(2, E3)
+        pres, inten = net.peak_decode(e3 + 1e-30, torch.tensor([[50., 80.], [60., 90.]]), torch.full((2,), 150.),
+                                      torch.full((2,), 30.), torch.ones(2), torch.ones(2, dtype=torch.long))
+        self.assertEqual(pres.shape, (2, 2))
+
     def test_fp_bias_init_and_tau_cap(self):
         bits = torch.zeros(10, V.NB)
         bits[:3, 0] = 1

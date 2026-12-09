@@ -1,4 +1,8 @@
-"""HybridV2 losses: L = 1.0 L_list_res + 0.5 L_fp + 0.5 L_peak + 0.25 L_global + 0.03 L_KoLeo, plus V2 calibration.
+"""HybridV2 losses: L = 1.0 L_list_res + 0.5 L_fp + 0.25 L_peak + 0.25 L_global + 0.03 L_KoLeo, plus V2 calibration.
+
+L_fp              160 * BCE + 16 * (1 - continuous Tanimoto); fp_head bias initialised to NP per-bit log-odds
+L_peak            presence BCE (observed vs hard-negative m/z) + Huber on log(1 + 100 * rel. intensity), observed
+                  peaks only; strict dot-product decoder <normalize(e3), q(phi)> (no phi -> output path)
 
 L_list_res logit  s_c = sg(s_fp)/tau_fp + sg(<z1, e1>)/tau_1 + <z2, e2>/tau_2   (positive at list index 0)
 s_fp              continuous Tanimoto(sigmoid(fp_logits), candidate bits), dropped per list with p_drop
@@ -9,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-WEIGHTS = dict(list_res=1.0, fp=0.5, peak=80.0, global_=0.25, koleo=0.03)  # peak 0.5 -> 80: step-100 GNN grad 0.010 -> 0.61 (pod, B64); 10 -> 0.25, 30 -> 0.35
+WEIGHTS = dict(list_res=1.0, fp=0.5, peak=0.25, global_=0.25, koleo=0.03)  # dot-product decoder: step-100 GNN grad 1.0 -> 2.62, 0.25 -> 0.70 (local B64)
 TAU_MIN, TAU_MAX, TAU_INIT = 0.02, 0.10, 0.07
 FP_BCE_W, FP_TAN_W = 160.0, 16.0  # 8x the 20/2 start: step-100 encoder grad 0.09 -> ~0.7 (local B64 calibration)
 

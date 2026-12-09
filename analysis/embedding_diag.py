@@ -26,6 +26,7 @@ Writes one JSON with the summary and the per-pool term arrays (for follow-up swe
 import argparse
 import importlib.util
 import json
+import os
 import math
 import sys
 import time
@@ -109,6 +110,8 @@ def load_v2_model(path):
     lp.load_state_dict(ck['loss_params'])
     torch.manual_seed(0)
     init = HybridV2(**ck['cfg']).eval()
+    if 'init_model' in ck:   # step-0 weights with BN / whitening statistics from the pre-training warm pass
+        init.load_state_dict(ck['init_model'])
     V2_STATE[id(model)] = dict(calib=ck['calibration'], taus=[float(t) for t in lp.taus()], resid=None, init=init)
     V2_STATE['keep'] = v2c.load_fp_keep()
     V2_STATE['v2c'], V2_STATE['v2l'] = v2c, v2l
@@ -136,6 +139,7 @@ def v2_mol_embed(model, v2feats, cond):
         hf.append(model.fp_features(fp))
     hg, hf = torch.cat(hg), torch.cat(hf)
     e1, e2, e3 = model.mol_heads(hg[None], hf[None], cond[:, None])
+    V2_STATE['last_hg'] = hg
     return torch.cat([e1, e2, e3], -1), hf
 
 
@@ -171,7 +175,8 @@ def v2_global_stats(model, v2feats, fp_pc, desc):
     e = e[0].numpy()
     ec = e - e.mean(0, keepdims=True)
     _, sv, vt = np.linalg.svd(ec, full_matrices=True)
-    V2_STATE[id(model)]['resid'] = torch.from_numpy(vt[20:].T.copy()).float()
+    if id(model) in V2_STATE:
+        V2_STATE[id(model)]['resid'] = torch.from_numpy(vt[20:].T.copy()).float()
     var = sv ** 2
     stats = {'geometry_cat': eff_rank(e), 'top20_pc_variance_share': float(var[:20].sum() / var.sum()),
              'r2_from_fp_top256_pcs': ridge_r2(fp_pc, e), 'r2_from_mass_and_heavy_atoms_only': ridge_r2(desc[:, :3], e)}
@@ -215,9 +220,30 @@ def v2_pool_stats(model, query, v2feats, truth_idx, tan):
         r['rank']['resid_pc21_256'] = rank_of((zc[:, None] * ec).sum(-1).mean(0).numpy(), truth_idx)
     eu, _ = v2_mol_embed(model, v2feats, v2_unknown_cond(model))
     en = eu[0].numpy()
+    if os.environ.get('V2_DUMP_POOLS') and truth_idx is not None:
+        V2_STATE.setdefault('dump', []).append((list(v2feats), truth_idx))
     if truth_idx is not None and len(en) > 1:
         e0, _ = v2_mol_embed(st['init'], v2feats, v2_unknown_cond(st['init']))
+        hg0 = V2_STATE['last_hg']
         e0 = e0[0].numpy()
+        others = [j for j in range(len(en)) if j != truth_idx]
+        x2 = e0[:, 64:192] / np.linalg.norm(e0[:, 64:192], axis=1, keepdims=True).clip(1e-12)
+        c2 = x2[others] @ x2[truth_idx]
+        j = others[int(np.argmax(c2))]
+        if round(float(c2.max()), 6) >= 1.0:
+            smis_ = V2_STATE.get('cur_smis') or []
+            h64 = hg0.double()
+            e64 = torch.from_numpy(e0[:, 64:192]).double()
+            cosd = lambda a, b: float(torch.nn.functional.cosine_similarity(a[None], b[None]).item())
+            V2_STATE.setdefault('exact_examples', []).append(dict(
+                smiles_truth=smis_[truth_idx] if smis_ else None, smiles_sibling=smis_[j] if smis_ else None,
+                dtype_pool=str(hg0.dtype), dtype_e2=str(e0.dtype),
+                cos_pool_fp32=cosd(hg0[truth_idx].float(), hg0[j].float()), cos_pool_fp64=cosd(h64[truth_idx], h64[j]),
+                cos_e2_fp32=cosd(torch.from_numpy(e0[truth_idx, 64:192]).float(), torch.from_numpy(e0[j, 64:192]).float()),
+                cos_e2_fp64=cosd(e64[truth_idx], e64[j]),
+                max_abs_pool_diff=float((hg0[truth_idx] - hg0[j]).abs().max()),
+                pool_norm=float(hg0[truth_idx].norm()),
+                same_fp_bits=bool(np.array_equal(v2feats[j][1], v2feats[truth_idx][1]))))
         others = [j for j in range(len(en)) if j != truth_idx]
         sib = {}
         for tag, arr in (('trained', en), ('step0', e0)):
@@ -418,6 +444,8 @@ def global_stats(models, fz, smiles, rng, n):
     for name, model in models.items():
         if kind(name) == 'v2':
             out['embeddings'][name] = v2_global_stats(model, [f[4] for f in feats], fp_pc, desc)
+            out['embeddings'][name + '_step0'] = v2_global_stats(V2_STATE[id(model)]['init'], [f[4] for f in feats],
+                                                                 fp_pc, desc)
             continue
         parts, readout = tower_parts(model, name, graphs, t_fp, t_desc, t_ofp)
         e = readout(parts).numpy()
@@ -715,6 +743,7 @@ def main():
                 continue
             tidx = ids.index(key) if key in ids else None
             tan = DataStructs.BulkTanimotoSimilarity(tfp, [MORGAN.GetFingerprint(Chem.MolFromSmiles(s)) for s in smis])
+            V2_STATE['cur_smis'] = smis
             row[tag] = pool_stats(models, query, feats, tidx, tan, aux['desc_var'])
         rows.append(row)
         if qn % 10 == 0 or qn == len(keys_q):
@@ -741,6 +770,12 @@ def main():
             part: {'n': len(v), 'median_max_tanimoto': float(np.median(v)),
                    'frac_ge_0.9': float(np.mean(np.asarray(v) >= 0.9)), 'frac_ge_0.7': float(np.mean(np.asarray(v) >= 0.7)),
                    'frac_ge_0.5': float(np.mean(np.asarray(v) >= 0.5))} for part, v in leak.items() if v}
+    if V2_STATE.get('dump'):
+        import pickle
+        with open(os.environ['V2_DUMP_POOLS'], 'wb') as fh:
+            pickle.dump(V2_STATE['dump'], fh)
+    if V2_STATE.get('exact_examples') is not None:
+        summary['v2_step0_exact1_examples'] = V2_STATE['exact_examples']
     out = {'seconds': round(time.time() - t0), 'models': list(models), 'global': glob, 'pools': summary,
            'per_query': rows}
     Path(a.out).write_text(json.dumps(out, default=float))
