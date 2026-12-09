@@ -75,10 +75,10 @@ def cos(a, b):
 def gems_part(args):
     path, guard, out = args
     guard = np.asarray(guard)
-    pm, mzs, its, n_raw, n_lt3, n_guard = [], [], [], 0, 0, 0
+    n_raw = n_lt3 = n_guard = 0
+    PM, MZ, IT, NP = [], [], [], []
     p = subprocess.Popen(['zstd', '-dc', path], stdout=subprocess.PIPE)
     fh = io.BufferedReader(p.stdout, buffer_size=1 << 22)
-    batch_pm, batch = [], []
     for _, h, pk in iter_text_records(fh, mgf=True):
         n_raw += 1
         if len(pk) < 3:
@@ -87,21 +87,17 @@ def gems_part(args):
         x = float(h.get('PEPMASS', '0').split()[0])
         if x <= 0:
             continue
-        batch_pm.append(x); batch.append(pk)
-    p.wait()
-    bad = within_ppm(guard, np.array(batch_pm)) if batch_pm else np.zeros(0, bool)
-    n_guard = int(bad.sum())
-    L = sum(1 for b in bad if not b)
-    MZ = np.zeros((L, TOP), np.float32); IT = np.zeros((L, TOP), np.float32); PM = np.zeros(L, np.float64)
-    NP = np.zeros(L, np.int16)
-    k = 0
-    for x, pk, b in zip(batch_pm, batch, bad):
-        if b:
+        if within_ppm(guard, [x])[0]:
+            n_guard += 1
             continue
         mz, it = topk([q[0] for q in pk], [q[1] for q in pk])
-        MZ[k, :len(mz)] = mz; IT[k, :len(it)] = it; PM[k] = x; NP[k] = len(mz)
-        k += 1
-    np.savez(out, precursor_mz=PM, mz=MZ, intensity=IT, n_peaks=NP)
+        m = np.zeros(TOP, np.float32); i = np.zeros(TOP, np.float32)
+        m[:len(mz)] = mz; i[:len(it)] = it
+        PM.append(x); MZ.append(m); IT.append(i); NP.append(len(mz))
+    p.wait()
+    L = len(PM)
+    np.savez(out, precursor_mz=np.array(PM), mz=np.stack(MZ) if L else np.zeros((0, TOP), np.float32),
+             intensity=np.stack(IT) if L else np.zeros((0, TOP), np.float32), n_peaks=np.array(NP, np.int16))
     return dict(part=Path(path).name, raw=n_raw, drop_lt3_peaks=n_lt3, drop_leak_guard=n_guard, kept=L,
                 median_peaks=float(np.median(NP)) if L else None)
 
