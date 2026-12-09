@@ -13,11 +13,14 @@ cd repo && git pull -q --ff-only && cd $W
 pip install -q 'kaggle>=2.0.0' rdkit==2026.3.3 pyarrow || exit 1
 mark() { echo "STAGE $1 $(date +%T)"; }
 mark data
-( cd data && [ -f train.parquet ] || { kaggle competitions download -c enveda-CASMI26-molecule-id-mass-spectra -f train.parquet -p . -q && unzip -o -q train.parquet.zip && rm -f train.parquet.zip; } ) &
-( cd data/ext && [ -f ext_spectra.parquet ] || kaggle datasets download meherdeepak2005/casmi26-ext-phase123 -p . --unzip -q ) &
-( cd assets && [ -f library.npz ] || kaggle datasets download meherdeepak2005/casmi26-newstack-assets -f library.npz -p . -q ) &
-( cd old && [ -f spec2mol_r.pt ] || kaggle datasets download meherdeepak2005/casmi26-spec2mol-r-old -p . --unzip -q ) &
-wait
+# sequential: 4 concurrent kaggle CLI starts crashed on import (first run writes its config)
+( cd data && [ -f train.parquet ] || { kaggle competitions download -c enveda-CASMI26-molecule-id-mass-spectra -f train.parquet -p . -q && unzip -o -q train.parquet.zip && rm -f train.parquet.zip; } )
+( cd data/ext && [ -f ext_spectra.parquet ] && [ -f splits.json ] || kaggle datasets download meherdeepak2005/casmi26-ext-phase123 -p . --unzip -q -o )
+( cd assets && [ -f library.npz ] || kaggle datasets download meherdeepak2005/casmi26-newstack-assets -f library.npz -p . -q )
+( cd old && [ -f spec2mol_r.pt ] || kaggle datasets download meherdeepak2005/casmi26-spec2mol-r-old -p . --unzip -q )
+for f in data/train.parquet data/ext/ext_spectra.parquet data/ext/splits.json assets/library.npz old/spec2mol_r.pt; do
+  [ -s $f ] || { echo "MISSING $f"; mark ABORT; exit 1; }
+done
 ( cd assets && [ -f library.npz ] || { unzip -o -q library.npz.zip && rm -f library.npz.zip; } )
 ls -la data data/ext assets old
 cd repo
