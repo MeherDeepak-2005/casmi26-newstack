@@ -164,8 +164,9 @@ class GlobalAttnBlock(nn.Module):
 
     def attend(self, h, g, slot, dist, valid):
         G, n = valid.shape
-        x = h.new_zeros(G, n, h.shape[-1])
-        x[g.graph_index, slot] = self.norm1(h)
+        xn = self.norm1(h)                         # autocast may return fp32 here while h is bf16
+        x = xn.new_zeros(G, n, xn.shape[-1])
+        x[g.graph_index, slot] = xn
         outs = []
         for s in range(0, G, self.chunk):
             xs, ds, vs = x[s:s + self.chunk], dist[s:s + self.chunk], valid[s:s + self.chunk]
