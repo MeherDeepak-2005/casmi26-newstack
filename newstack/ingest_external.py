@@ -324,6 +324,8 @@ def main():
                 c['drop_mslevel'] += 1
                 continue
             r['adduct'] = norm_adduct(r['adduct_orig'])
+            if r['adduct'] is None and r['adduct_orig'] is None and src == 'tims_bench':
+                r['adduct'] = '?'
             if r['adduct'] is None:
                 c['drop_adduct_not_in_10'] += 1
                 continue
@@ -367,6 +369,14 @@ def main():
             c['drop_bad_or_charged_structure'] += 1
             continue
         ik, mass, formula, smi, ikraw = ch
+        if r['adduct'] == '?':
+            hits = [k for k, o in ION_OFFSETS.items() if abs(r['precursor_mz'] - mass - o) / (mass + o) * 1e6 <= 5.0]
+            if len(hits) != 1:
+                c['drop_unlabeled_adduct_no_unique_match'] += 1
+                continue
+            r['adduct'] = hits[0]
+            r['adduct_orig'] = 'inferred:' + hits[0]
+            c['adduct_inferred_unique_5ppm'] += 1
         theo = mass + ION_OFFSETS[r['adduct']]
         ppm = (r['precursor_mz'] - theo) / theo * 1e6
         if abs(ppm) > PPM_MAX:
