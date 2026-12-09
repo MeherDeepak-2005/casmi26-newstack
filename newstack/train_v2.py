@@ -173,7 +173,8 @@ def peak_queries(D, sb, partner, gen, n_part=24, n_off=24, n_uni=8, tol=0.01):
     mz = torch.cat([obs_mz, neg], 1)
     tgt = torch.cat([torch.log1p(100 * obs_it), torch.zeros_like(neg)], 1)
     valid = torch.cat([obs_valid, nv], 1)
-    return mz, tgt, valid
+    observed = torch.cat([obs_valid, torch.zeros_like(nv)], 1)
+    return mz, tgt, observed, valid
 
 
 def forward_terms(net, lp, D, batch, gen, cfg):
@@ -198,15 +199,15 @@ def forward_terms(net, lp, D, batch, gen, cfg):
     fp_keep = (torch.rand(len(pos), device=dev, generator=gen) >= cfg['fp_mod_drop']).float()
     parts = {}
     parts['list_res'] = LS.loss_list_res(LS.list_logits(s_fp, s1, s2, lp, fp_keep), valid)
-    parts['fp'] = LS.loss_fp(fp_logits, y_list[:, 0])
+    parts['fp'] = LS.loss_fp(fp_logits, y_list[:, 0], cfg['fp_bce_w'], cfg['fp_tan_w'])
     pi = torch.as_tensor(inv[:, 0], device=dev)
     e1_pairs, _, _ = net.mol_heads(hg[pi][None], hf[pi][None], cond[:, None])
     kid = torch.as_tensor(D.key_id[pos], device=dev)
     parts['global_'] = LS.loss_global(z1, e1_pairs, kid, kid, lp)
     if 'peak' in cfg['terms']:
-        mz, tgt, qv = peak_queries(D, sb, partner, gen)
-        pred = net.peak_decode(e3[:, 0], mz, sb['prec'], sb['ce'], sb['ce_known'], sb['add'])
-        parts['peak'] = LS.loss_peak(pred, tgt, qv)
+        mz, tgt, obs, qv = peak_queries(D, sb, partner, gen)
+        pres, inten = net.peak_decode(e3[:, 0], mz, sb['prec'], sb['ce'], sb['ce_known'], sb['add'])
+        parts['peak'] = LS.loss_peak(pres, inten, tgt, obs, qv)
     if 'koleo' in cfg['terms']:
         flat_key = torch.as_tensor(D.key_id[lists], device=dev).reshape(-1)
         parts['koleo'] = LS.loss_koleo(e2.reshape(-1, e2.shape[-1]), flat_key)
@@ -272,12 +273,7 @@ def score_lists(net, D, queries, lists_of, max_spec=8, resid=None):
         s1 = (z1[:, None] * e1).sum(-1).mean(0)
         s2 = (z2[:, None] * e2).sum(-1).mean(0)
         sfp = LS.cont_tanimoto(torch.sigmoid(fl.float())[:, None], D.fp[ct].float()[None]).mean(0)
-        x = sb['x']
-        pred = net.peak_decode(e3, x[..., 0], sb['prec'], sb['ce'], sb['ce_known'], sb['add'])
-        ov = (torch.arange(x.shape[1], device=dev)[None] < sb['l'][:, None])
-        h = torch.nn.functional.huber_loss(pred, torch.log1p(100 * x[..., 1])[:, None].expand_as(pred),
-                                           reduction='none')
-        speak = -((h * ov[:, None]).sum(-1) / ov.sum(-1, keepdim=True)).mean(0)
+        speak = net.peak_score(e3, sb['x'], sb['l'], sb['prec'], sb['ce'], sb['ce_known'], sb['add']).mean(0)
         vals = [s1, s2, sfp, speak]
         if resid is not None:
             zc = torch.cat([z1, z2, torch.zeros_like(e3[:, 0])], -1).float() @ resid
@@ -343,6 +339,12 @@ def main():
     ap.add_argument('--smoke', action='store_true')
     ap.add_argument('--grad-step', type=int, default=100)
     ap.add_argument('--eval-n', type=int, default=400)
+    ap.add_argument('--w-fp', type=float, default=LS.WEIGHTS['fp'])
+    ap.add_argument('--fp-bce-w', type=float, default=LS.FP_BCE_W)
+    ap.add_argument('--fp-tan-w', type=float, default=LS.FP_TAN_W)
+    ap.add_argument('--w-peak', type=float, default=LS.WEIGHTS['peak'])
+    ap.add_argument('--tau-freeze', type=int, default=500)
+    ap.add_argument('--no-fp-bias-init', action='store_true')
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -353,8 +355,14 @@ def main():
     t0 = time.time()
     D = Data(a.prepared, a.siblings, dev)
     terms = set(a.terms.replace('base', 'list_res,fp,global_').split(','))
-    cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms)
+    cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms, fp_bce_w=a.fp_bce_w, fp_tan_w=a.fp_tan_w)
+    weights = dict(LS.WEIGHTS, fp=a.w_fp, peak=a.w_peak)
     net = HybridV2(a.size).to(dev)
+    np_ids = torch.as_tensor(D.tiers[0], device=dev)
+    fp_bias = LS.np_logodds_bias(D.fp[np_ids])
+    if not a.no_fp_bias_init:
+        with torch.no_grad():
+            net.fp_head.bias.copy_(fp_bias)
     lp = LS.LossParams().to(dev)
     wrap = Trainable(net, lp)
     opt = build_optimizer(wrap, lr=a.lr, fused=dev.type == 'cuda')
@@ -375,17 +383,21 @@ def main():
         tsamp = time.time() - ts
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
             parts, _ = forward_terms(net, lp, D, batch, gen, cfg)
-        loss = LS.total_loss(parts, enabled=terms)
+        loss = LS.total_loss(parts, weights, enabled=terms)
         if not torch.isfinite(loss):
             raise FloatingPointError(f'nonfinite loss at step {step}: {parts}')
         if step == a.grad_step or (a.smoke and step in (1, a.steps)):
-            gnorms[step] = dict(spectrum_encoder=grad_norms(parts, params, LS.WEIGHTS),
-                                mol_gnn=grad_norms(parts, mparams, LS.WEIGHTS))
+            gnorms[step] = dict(spectrum_encoder=grad_norms(parts, params, weights),
+                                mol_gnn=grad_norms(parts, mparams, weights))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(wrap.parameters(), 1.0)
         opt.step()
         lp.project()
+        if step <= a.tau_freeze:
+            with torch.no_grad():
+                for t in (lp.tau_fp, lp.tau_1, lp.tau_2):
+                    t.fill_(LS.TAU_INIT)
         if step % 25 == 0:
             sb = D.spectrum_batch(batch[3][:32])
             qk.clip(qk.probe(sb['x'], sb['l'], sb['meta'], sb['add']))
@@ -402,7 +414,8 @@ def main():
     peak_mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.type == 'cuda' else float('nan')
     ck = dict(model=net.state_dict(), loss_params=lp.state_dict(), cfg=net.cfg, step=a.steps,
               contract=dict(nb=V.NB, fp_sha=V.FP_KEEP_SHA256, graph=V.GRAPH_CONTRACT, maxp=V.MAXP),
-              terms=sorted(terms))
+              terms=sorted(terms), weights=weights, fp_loss=dict(bce_w=a.fp_bce_w, tan_w=a.fp_tan_w),
+              tau_freeze=a.tau_freeze, fp_bias_init=not a.no_fp_bias_init)
     rng_e = np.random.default_rng(0)
     v2q = [int(q) for q in rng_e.permutation(list(D.v2_lists))[:a.eval_n]]
     t_e = time.time()
@@ -415,7 +428,9 @@ def main():
     torch.save(ck, a.out / 'hybrid_v2_smoke.pt')
     st = np.asarray(times[10:] or times)
     summary = dict(params_M=round(n_params(net) / 1e6, 3), size=a.size, batch=a.batch, list=a.list,
-                   steps=a.steps, terms=sorted(terms), device=str(dev),
+                   steps=a.steps, terms=sorted(terms), device=str(dev), weights=weights,
+                   fp_loss=dict(bce_w=a.fp_bce_w, tan_w=a.fp_tan_w), tau_freeze=a.tau_freeze,
+                   fp_bias_init=not a.no_fp_bias_init,
                    gpu=torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu',
                    peak_mem_GiB=round(peak_mem, 3), sec_per_step_median=float(np.median(st)),
                    sec_per_step_mean=float(st.mean()), sample_sec_median=float(np.median([h['sample_sec'] for h in hist])),

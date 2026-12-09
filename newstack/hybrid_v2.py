@@ -158,7 +158,7 @@ class HybridV2(nn.Module):
         self.e3_head = nn.Sequential(nn.Linear(2 * g, 128), nn.SiLU(), nn.Linear(128, E3))
         # ---- peak-query decoder
         self.q_adduct = nn.Embedding(V.NADD, 8)
-        self.peak_dec = nn.Sequential(nn.Linear(E3 + 4 * peak_freq + 4 + 8, 256), nn.SiLU(), nn.Linear(256, 1))
+        self.peak_dec = nn.Sequential(nn.Linear(E3 + 4 * peak_freq + 4 + 8, 256), nn.SiLU(), nn.Linear(256, 2))  # (presence logit, log(1 + intensity%))
 
     # ------------------------------------------------------------------ spectrum side
     @staticmethod
@@ -252,7 +252,8 @@ class HybridV2(nn.Module):
 
     # ------------------------------------------------------------------ peak-query decoder
     def peak_decode(self, e3, mz, prec, ce, ce_known, adduct):
-        """e3 [B, K, E3] or [B, E3]; mz [B, Q]; prec/ce/ce_known/adduct [B] -> predicted log(1 + intensity%) [B, (K,) Q]."""
+        """e3 [B, K, E3] or [B, E3]; mz [B, Q]; prec/ce/ce_known/adduct [B] -> (presence logit, log(1 + intensity%)),
+        each [B, (K,) Q]."""
         nl = (prec[:, None] - mz).clamp_min(0)
         ce = torch.where(ce_known > 0, ce, torch.zeros_like(ce))
         q = torch.cat([fourier(mz, self.wq), fourier(nl, self.wq),
@@ -265,7 +266,20 @@ class HybridV2(nn.Module):
             e = e3[:, :, None].expand(-1, -1, mz.shape[1], -1)
         else:
             e = e3[:, None].expand(-1, mz.shape[1], -1)
-        return self.peak_dec(torch.cat([e, q], -1)).squeeze(-1)
+        out = self.peak_dec(torch.cat([e, q], -1))
+        return out[..., 0], out[..., 1]
+
+    def peak_score(self, e3, x, lengths, prec, ce, ce_known, adduct):
+        """Candidate peak agreement [B, K]: mean over observed peaks of log sigmoid(presence) - Huber(intensity)."""
+        pres, inten = self.peak_decode(e3, x[..., 0], prec, ce, ce_known, adduct)
+        ov = (torch.arange(x.shape[1], device=x.device)[None] < lengths[:, None]).to(pres.dtype)
+        if pres.dim() == 3:
+            ov = ov[:, None]
+        tgt = torch.log1p(100 * x[..., 1])
+        tgt = tgt[:, None].expand_as(inten) if inten.dim() == 3 else tgt
+        h = F.huber_loss(inten.float(), tgt.float(), reduction='none')
+        per = F.logsigmoid(pres.float()) - h
+        return (per * ov).sum(-1) / ov.sum(-1).clamp_min(1)
 
 
 def n_params(model, prefix=None):

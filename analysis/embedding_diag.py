@@ -91,6 +91,7 @@ def load_models(a):
 
 
 V2_NAMES = set()
+V2_SLICES = {'e1': (0, 64), 'e2': (64, 192), 'e3': (192, 256)}
 V2_STATE = {}
 
 
@@ -106,7 +107,9 @@ def load_v2_model(path):
     model.load_state_dict(ck['model'])
     lp = v2l.LossParams()
     lp.load_state_dict(ck['loss_params'])
-    V2_STATE[id(model)] = dict(calib=ck['calibration'], taus=[float(t) for t in lp.taus()], resid=None)
+    torch.manual_seed(0)
+    init = HybridV2(**ck['cfg']).eval()
+    V2_STATE[id(model)] = dict(calib=ck['calibration'], taus=[float(t) for t in lp.taus()], resid=None, init=init)
     V2_STATE['keep'] = v2c.load_fp_keep()
     V2_STATE['v2c'], V2_STATE['v2l'] = v2c, v2l
     return model
@@ -172,8 +175,12 @@ def v2_global_stats(model, v2feats, fp_pc, desc):
     var = sv ** 2
     stats = {'geometry_cat': eff_rank(e), 'top20_pc_variance_share': float(var[:20].sum() / var.sum()),
              'r2_from_fp_top256_pcs': ridge_r2(fp_pc, e), 'r2_from_mass_and_heavy_atoms_only': ridge_r2(desc[:, :3], e)}
-    for name, (a, b) in {'e1': (0, 64), 'e2': (64, 192), 'e3': (192, 256)}.items():
-        stats[name] = {'geometry': eff_rank(e[:, a:b]), 'mean_pairwise_cos': mean_pair_cos(e[:, a:b])}
+    for name, (a, b) in V2_SLICES.items():
+        sl = e[:, a:b] - e[:, a:b].mean(0, keepdims=True)
+        v = np.linalg.svd(sl, compute_uv=False) ** 2
+        stats[name] = {'geometry': eff_rank(e[:, a:b]), 'mean_pairwise_cos': mean_pair_cos(e[:, a:b]),
+                       'participation_ratio': float(v.sum() ** 2 / (v ** 2).sum()),
+                       'top20_pc_variance_share': float(v[:20].sum() / v.sum())}
     return stats
 
 
@@ -190,10 +197,7 @@ def v2_pool_stats(model, query, v2feats, truth_idx, tan):
     s1 = (z1[:, None] * e1).sum(-1).mean(0)
     s2 = (z2[:, None] * e2).sum(-1).mean(0)
     sfp = v2l.cont_tanimoto(torch.sigmoid(fl)[:, None], fp[None]).mean(0)
-    pred = model.peak_decode(e3, sb['x'][..., 0], sb['prec'], sb['ce'], sb['ck'], sb['add'])
-    ov = torch.arange(sb['x'].shape[1])[None] < sb['l'][:, None]
-    h = torch.nn.functional.huber_loss(pred, torch.log1p(100 * sb['x'][..., 1])[:, None].expand_as(pred), reduction='none')
-    speak = -((h * ov[:, None]).sum(-1) / ov.sum(-1, keepdim=True)).mean(0)
+    speak = model.peak_score(e3, sb['x'], sb['l'], sb['prec'], sb['ce'], sb['ck'], sb['add']).mean(0)
     feats = {'s1': s1[None].double(), 's2': s2[None].double(), 's_fp': sfp[None].double(), 's_peak': speak[None].double()}
     valid = torch.ones(1, len(v2feats), dtype=torch.bool)
     cal = v2l.calibrated_score(feats, valid, st['calib']['weights'], st['calib']['floors'])[0].numpy()
@@ -211,6 +215,23 @@ def v2_pool_stats(model, query, v2feats, truth_idx, tan):
         r['rank']['resid_pc21_256'] = rank_of((zc[:, None] * ec).sum(-1).mean(0).numpy(), truth_idx)
     eu, _ = v2_mol_embed(model, v2feats, v2_unknown_cond(model))
     en = eu[0].numpy()
+    if truth_idx is not None and len(en) > 1:
+        e0, _ = v2_mol_embed(st['init'], v2feats, v2_unknown_cond(st['init']))
+        e0 = e0[0].numpy()
+        others = [j for j in range(len(en)) if j != truth_idx]
+        sib = {}
+        for tag, arr in (('trained', en), ('step0', e0)):
+            for sn, (a, b) in V2_SLICES.items():
+                x = arr[:, a:b] / np.linalg.norm(arr[:, a:b], axis=1, keepdims=True).clip(1e-12)
+                c = x[others] @ x[truth_idx]
+                sib[f'{tag}_{sn}_closest_cos'] = round(float(c.max()), 6)
+                sib[f'{tag}_{sn}_n_exact_1'] = int((np.round(c, 6) >= 1.0).sum())
+        tf = v2feats[truth_idx]
+        same_feat = [j for j in others if np.array_equal(v2feats[j][1], tf[1]) and
+                     v2feats[j][0].atoms.shape == tf[0].atoms.shape and
+                     np.array_equal(np.sort(v2feats[j][0].atoms, 0), np.sort(tf[0].atoms, 0))]
+        sib['n_siblings_identical_fp_and_atom_multiset'] = len(same_feat)
+        r['sibling_cos'] = sib
     r['within_pool_mean_cos'] = mean_pair_cos(en) if len(en) > 1 else float('nan')
     if truth_idx is not None and len(en) > 2:
         others = [j for j in range(len(en)) if j != truth_idx]
@@ -705,6 +726,16 @@ def main():
             rs = [r[tag][name] for r in rows if r.get(tag)]
             extra = ('s1', 's2', 'peak', 'resid_pc21_256')
             summary[tag][name]['v2_mrr'] = {k: mrr([x['rank'][k] for x in rs if k in x['rank']]) for k in extra}
+            sc = [x['sibling_cos'] for x in rs if 'sibling_cos' in x]
+            if sc:
+                summary[tag][name]['sibling_cos_median'] = {k: round(float(np.median([d[k] for d in sc])), 6)
+                                                            for k in sc[0] if 'closest' in k}
+                summary[tag][name]['sibling_cos_max'] = {k: round(float(np.max([d[k] for d in sc])), 6)
+                                                         for k in sc[0] if 'closest' in k}
+                summary[tag][name]['pools_with_exact_1'] = {k: int(sum(d[k] > 0 for d in sc))
+                                                            for k in sc[0] if 'exact' in k}
+                summary[tag][name]['pools_with_identical_features'] = int(
+                    sum(d['n_siblings_identical_fp_and_atom_multiset'] > 0 for d in sc))
     if leak:
         summary['train_neighbour_leakage'] = {
             part: {'n': len(v), 'median_max_tanimoto': float(np.median(v)),

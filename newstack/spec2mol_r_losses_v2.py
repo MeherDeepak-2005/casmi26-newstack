@@ -9,8 +9,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-WEIGHTS = dict(list_res=1.0, fp=0.5, peak=0.5, global_=0.25, koleo=0.03)
-TAU_MIN, TAU_MAX, TAU_INIT = 0.02, 0.20, 0.07
+WEIGHTS = dict(list_res=1.0, fp=0.5, peak=10.0, global_=0.25, koleo=0.03)  # peak 0.5 -> 10: GNN grad 0.038 -> ~0.75
+TAU_MIN, TAU_MAX, TAU_INIT = 0.02, 0.10, 0.07
+FP_BCE_W, FP_TAN_W = 160.0, 16.0  # 8x the 20/2 start: step-100 encoder grad 0.09 -> ~0.7 (local B64 calibration)
 
 
 class LossParams(nn.Module):
@@ -54,18 +55,28 @@ def loss_list_res(logits, valid):
     return F.cross_entropy(logits, torch.zeros(len(logits), dtype=torch.long, device=logits.device))
 
 
-def loss_fp(fp_logits, y):
-    """Unweighted BCE (pos_weight 1) + 0.5 * (1 - continuous Tanimoto)."""
+def loss_fp(fp_logits, y, bce_w=FP_BCE_W, tan_w=FP_TAN_W):
+    """bce_w * unweighted BCE (pos_weight 1) + tan_w * (1 - continuous Tanimoto)."""
     fp_logits, y = fp_logits.float(), y.float()
     bce = F.binary_cross_entropy_with_logits(fp_logits, y)
-    return bce + 0.5 * (1 - cont_tanimoto(torch.sigmoid(fp_logits), y)).mean()
+    return bce_w * bce + tan_w * (1 - cont_tanimoto(torch.sigmoid(fp_logits), y)).mean()
 
 
-def loss_peak(pred, target, valid, delta=1.0):
-    """Huber on log(1 + intensity%) over valid queries (observed peaks + hard negative m/z with target 0)."""
-    h = F.huber_loss(pred.float(), target.float(), reduction='none', delta=delta)
-    v = valid.to(h.dtype)
-    return (h * v).sum() / v.sum().clamp_min(1)
+def np_logodds_bias(fp_bits, clamp=6.0, eps=1e-6):
+    """Per-bit log(pi_d / (1 - pi_d)) from NP training structures, clamped to [-clamp, clamp]."""
+    pi = fp_bits.float().mean(0).clamp(eps, 1 - eps)
+    return torch.log(pi / (1 - pi)).clamp(-clamp, clamp)
+
+
+def loss_peak(pres, inten, target, observed, valid, delta=1.0, int_w=1.0):
+    """Peak presence BCE (observed peak = 1 vs hard-negative m/z = 0, over valid queries)
+    + int_w * Huber on log(1 + 100 * rel. intensity) over observed peaks only."""
+    v = valid.float()
+    bce = F.binary_cross_entropy_with_logits(pres.float(), observed.float(), reduction='none')
+    bce = (bce * v).sum() / v.sum().clamp_min(1)
+    o = (observed & valid).float()
+    h = F.huber_loss(inten.float(), target.float(), reduction='none', delta=delta)
+    return bce + int_w * (h * o).sum() / o.sum().clamp_min(1)
 
 
 def loss_global(z1, e1_pairs, row_key, col_key, lp):

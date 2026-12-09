@@ -157,6 +157,50 @@ class ContractTest(unittest.TestCase):
         self.assertGreater(float(net.adduct.weight.grad[0].abs().sum()), 0)
         self.assertEqual(float(meta[:, 1].abs().sum()), 0.0)
 
+    def test_film_identity_at_init(self):
+        net = HybridV2('S').eval()
+        self.assertEqual(float(net.film.weight.abs().sum() + net.film.bias.abs().sum()), 0.0)
+        hg = net.mol_backbone(batch_from_store(self.store, torch.arange(4)))
+        hf = net.fp_features(self.fp)
+        c_unk = net.condition(torch.zeros(1, dtype=torch.long), torch.zeros(1), torch.zeros(1))
+        c_k = net.condition(torch.tensor([7]), torch.tensor([40.0]), torch.ones(1))
+        a, b = net.mol_heads(hg, hf, c_unk), net.mol_heads(hg, hf, c_k)
+        for x, y in zip(a, b):
+            self.assertTrue(torch.equal(x, y))          # gamma = 1, beta = 0 for every condition at step 0
+        e2 = a[1]
+        cos = e2 @ e2.T
+        self.assertLess(float(cos[0, 1]), 0.999999)     # distinct molecules never collapse at init
+
+    def test_peak_loss_and_score(self):
+        net = HybridV2('S').train()
+        hg = net.mol_backbone(batch_from_store(self.store, torch.arange(2)))
+        _, _, e3 = net.mol_heads(hg, None, net.condition(torch.ones(2, dtype=torch.long), torch.full((2,), 30.), torch.ones(2)))
+        mz = torch.tensor([[41., 77., 105., 60.], [41., 77., 105., 90.]])
+        obs = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 0]], dtype=torch.bool)
+        tgt = torch.log1p(100 * torch.tensor([[.3, 1., .5, 0.], [.3, 1., .5, 0.]]))
+        pres, inten = net.peak_decode(e3, mz, torch.full((2,), 150.), torch.full((2,), 30.), torch.ones(2),
+                                      torch.ones(2, dtype=torch.long))
+        loss = LS.loss_peak(pres, inten, tgt, obs, torch.ones_like(obs))
+        loss.backward()
+        self.assertGreater(float(net.gnn[0].update[0].weight.grad.abs().sum()), 0)
+        x, l, meta, add, ce, ck, prec = spectra(2)
+        sc = net.peak_score(e3[:, None].expand(-1, 3, -1), x, l, prec, ce, ck, add)
+        self.assertEqual(sc.shape, (2, 3))
+        self.assertTrue(torch.isfinite(sc).all())
+
+    def test_fp_bias_init_and_tau_cap(self):
+        bits = torch.zeros(10, V.NB)
+        bits[:3, 0] = 1
+        bits[:, 1] = 1
+        b = LS.np_logodds_bias(bits)
+        self.assertAlmostEqual(float(b[0]), float(np.log(0.3 / 0.7)), places=4)
+        self.assertEqual(float(b[1]), 6.0)
+        self.assertEqual(float(b[2]), -6.0)
+        lp = LS.LossParams()
+        with torch.no_grad():
+            lp.tau_2.fill_(0.5)
+        self.assertAlmostEqual(float(lp.taus()[2]), 0.10, places=6)
+
     # ---------------------------------------------------------------- 3,176-bit alignment
     def test_fp_shape_alignment(self):
         keep = V.load_fp_keep()
