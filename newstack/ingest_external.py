@@ -179,7 +179,18 @@ def _lst(v):
 
 def parse_tims(R):
     """Only the timsTOF spike-in libraries; the nist23 rows of this file are never read (NIST is banned)."""
+    import csv
     smap = json.loads((R / 'tims/data_clean_tmp/cache/inchikey_smiles_map.json').read_text())
+    with open(R / 'tims/data_clean_tmp/library_spectra/reframe_smiles_list.csv', newline='') as f:
+        for row in csv.DictReader(f):
+            if row.get('canonical_ikey') and row.get('smile'):
+                smap.setdefault(row['canonical_ikey'], row['smile'])
+    lot = Path(__file__).resolve().parent / 'out/lotus.json'
+    s14 = {k[:14]: v for k, v in smap.items()}
+    if lot.exists():
+        for k, v in json.loads(lot.read_text()).items():
+            if v.get('s'):
+                s14.setdefault(k, v['s'])
     t = pq.read_table(R / TIMS_LIB, filters=[('ingest_lib', 'in', list(TIMS_LIBS))],
                       columns=['inchikey_2d', 'ingest_lib', 'instrument_type', 'normalized_adduct', 'normalized_mzs',
                                'normalized_intensities', 'precursor_mz', '__index_level_0__'])
@@ -187,8 +198,7 @@ def parse_tims(R):
     for i in range(t.num_rows):
         assert 'nist' not in d['ingest_lib'][i].lower()
         ik = d['inchikey_2d'][i] or ''
-        smi = smap.get(ik) or smap.get(ik[:14]) or next((v for k, v in smap.items() if k[:14] == ik[:14]), None) \
-            if ik else None
+        smi = (smap.get(ik) or s14.get(ik[:14])) if ik else None
         mz, it = _lst(d['normalized_mzs'][i]), _lst(d['normalized_intensities'][i])
         yield rec('tims_bench', TIMS_LIB, d['__index_level_0__'][i], smi, None, d['normalized_adduct'][i],
                   fnum(d['precursor_mz'][i]), mz, it, None, 'timsTOF', lib=d['ingest_lib'][i], inchikey=ik)
