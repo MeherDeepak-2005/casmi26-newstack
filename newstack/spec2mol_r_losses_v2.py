@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-WEIGHTS = dict(list_res=1.0, fp=0.5, peak=10.0, global_=0.25, koleo=0.03)  # peak 0.5 -> 10: GNN grad 0.038 -> ~0.75
+WEIGHTS = dict(list_res=1.0, fp=0.5, peak=80.0, global_=0.25, koleo=0.03)  # peak 0.5 -> 80: step-100 GNN grad 0.010 -> 0.61 (pod, B64); 10 -> 0.25, 30 -> 0.35
 TAU_MIN, TAU_MAX, TAU_INIT = 0.02, 0.10, 0.07
 FP_BCE_W, FP_TAN_W = 160.0, 16.0  # 8x the 20/2 start: step-100 encoder grad 0.09 -> ~0.7 (local B64 calibration)
 
