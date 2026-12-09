@@ -165,7 +165,9 @@ def v3_worker(args):
     from rdkit.Chem import rdFingerprintGenerator
     from chem import identity
     spec = importlib.util.spec_from_file_location('analog_gen', rules_path)
-    rules = importlib.util.module_from_spec(spec); spec.loader.exec_module(rules)
+    rules = importlib.util.module_from_spec(spec)
+    sys.modules['analog_gen'] = rules
+    spec.loader.exec_module(rules)
     gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
     fps = [gen.GetFingerprint(Chem.MolFromSmiles(s)) for s in lib_smis]
     return build_v3(chunk, list(zip(lib_keys, lib_smis)), fps, rules, identity)
@@ -191,6 +193,12 @@ def main():
     lotus_canon = set(json.loads((E / 'lotus_canon.json').read_text()))
     splits = json.loads((E / 'splits.json').read_text())
     V1, V2 = set(splits['V1']), set(splits['V2'])
+    if (E / 'audit_ckpt.pkl').exists():
+        import pickle
+        c = pickle.loads((E / 'audit_ckpt.pkl').read_bytes())
+        log('resuming from checkpoint (sections 1-2 done)')
+        return section3(a, E, log, rng, c['keys'], c['packed'], c['extra'], c['formula'], c['kept'], c['audit'],
+                        c['smi_of'], lotus_canon, V1, V2, c['tr'], c['ex'], t0)
 
     # ---- structures and spectra tables ----
     cols = ['ingest_lib', 'normalized_smiles', 'adduct', 'collision_energy_ev', 'instrument_type', 'num_peaks',
@@ -291,6 +299,17 @@ def main():
         formula_only_r2_median_bit=round(float(np.median(1 - sse[good] / sst[good])), 4))
     log('interdependency', audit['interdependency'])
 
+    import pickle
+    (E / 'audit_ckpt.pkl').write_bytes(pickle.dumps(dict(keys=keys, packed=packed, extra=extra, formula=formula,
+                                                         is_np=is_np, is_train=is_train, kept=kept, audit=audit,
+                                                         smi_of=smi_of, tr=tr, ex=ex), protocol=5))
+    return section3(a, E, log, rng, keys, packed, extra, formula, kept, audit, smi_of, lotus_canon, V1, V2, tr, ex, t0)
+
+
+def section3(a, E, log, rng, keys, packed, extra, formula, kept, audit, smi_of, lotus_canon, V1, V2, tr, ex, t0):
+    kidx = {k: i for i, k in enumerate(keys)}
+    tc = pq.read_table(E / 'train_canon.parquet').to_pydict()
+    tmap = dict(zip(tc['smiles'], tc['ik14']))
     # ---- 3. discriminative power: same-formula lists and masked 1-edit (V3) lists ----
     byf = collections.defaultdict(list)
     for i, f in enumerate(formula):
