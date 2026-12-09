@@ -205,7 +205,7 @@ def forward_terms(net, lp, D, batch, gen, cfg):
     kid = torch.as_tensor(D.key_id[pos], device=dev)
     parts['global_'] = LS.loss_global(z1, e1_pairs, kid, kid, lp)
     if 'peak' in cfg['terms']:
-        mz, tgt, obs, qv = peak_queries(D, sb, partner, gen)
+        mz, tgt, obs, qv = peak_queries(D, sb, partner, cfg.get('gen_peak', gen))  # own RNG: data order term-independent
         pres, inten = net.peak_decode(e3[:, 0], mz, sb['prec'], sb['ce'], sb['ce_known'], sb['add'])
         parts['peak'] = LS.loss_peak(pres, inten, tgt, obs, qv)
     if 'koleo' in cfg['terms']:
@@ -363,6 +363,10 @@ def main():
     ap.add_argument('--w-peak', type=float, default=LS.WEIGHTS['peak'])
     ap.add_argument('--tau-freeze', type=int, default=500)
     ap.add_argument('--no-fp-bias-init', action='store_true')
+    ap.add_argument('--sched', default='const', choices=['const', 'cosine'])
+    ap.add_argument('--eval-every', type=int, default=0)
+    ap.add_argument('--fail-step', type=int, default=0)
+    ap.add_argument('--fail-sec', type=float, default=0.25)
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -370,10 +374,12 @@ def main():
     rng = np.random.default_rng(SEED)
     dev = torch.device(a.device)
     gen = torch.Generator(device=dev); gen.manual_seed(SEED)
+    gen_peak = torch.Generator(device=dev); gen_peak.manual_seed(SEED + 1)
     t0 = time.time()
     D = Data(a.prepared, a.siblings, dev)
     terms = set(a.terms.replace('base', 'list_res,fp,global_').split(','))
-    cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms, fp_bce_w=a.fp_bce_w, fp_tan_w=a.fp_tan_w)
+    cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms, fp_bce_w=a.fp_bce_w, fp_tan_w=a.fp_tan_w,
+               gen_peak=gen_peak)
     weights = dict(LS.WEIGHTS, fp=a.w_fp, peak=a.w_peak)
     net = HybridV2(a.size, pool_max=not a.no_pool_max).to(dev)
     np_ids = torch.as_tensor(D.tiers[0], device=dev)
@@ -394,9 +400,37 @@ def main():
         torch.cuda.reset_peak_memory_stats()
     hist, gnorms, times = [], {}, []
     params, mparams = trunk_params(net), mol_trunk_params(net)
+    meta_ck = dict(cfg=net.cfg, contract=dict(nb=V.NB, fp_sha=V.FP_KEEP_SHA256, graph=V.GRAPH_CONTRACT, maxp=V.MAXP),
+                   terms=sorted(terms), weights=weights, fp_loss=dict(bce_w=a.fp_bce_w, tan_w=a.fp_tan_w),
+                   tau_freeze=a.tau_freeze, fp_bias_init=not a.no_fp_bias_init, sched=a.sched, lr=a.lr,
+                   warmup=a.warmup, steps=a.steps, seed=SEED)
+    rng_e = np.random.default_rng(0)
+    v2q = [int(q) for q in rng_e.permutation(list(D.v2_lists))[:a.eval_n]]
+    v3q = [int(q) for q in list(D.v3)[:a.eval_n]] if D.v3 else []
+    evals, best = [], dict(v2=-1.0, step=0)
+
+    def periodic_eval(step):
+        te = time.time()
+        if dev.type == 'cuda':
+            torch.cuda.empty_cache()
+        r2, cal = evaluate(net, D, v2q, D.v2_lists)
+        r3 = evaluate(net, D, v3q, D.v3, cal)[0] if v3q else None
+        rec = dict(step=step, v2=r2, v3=r3, calibration=cal, sec=time.time() - te)
+        evals.append(rec)
+        if r2['mrr_calibrated'] > best['v2']:
+            best.update(v2=r2['mrr_calibrated'], step=step)
+            torch.save(dict(meta_ck, model=net.state_dict(), loss_params=lp.state_dict(), step=step, calibration=cal,
+                            init_model=init_state, v2=r2, v3=r3), a.out / 'hybrid_v2_best.pt')
+        (a.out / 'evals.json').write_text(json.dumps(dict(evals=evals, best=best), default=float))
+        print(json.dumps(dict(eval_step=step, v2_cal=round(r2['mrr_calibrated'], 4),
+                              v2={k[4:]: round(v, 4) for k, v in r2.items() if k.startswith('mrr_s') and isinstance(v, float)},
+                              v3_cal=round(r3['mrr_calibrated'], 4) if r3 else None, best=best,
+                              sec=round(rec['sec'], 1))), flush=True)
     for step in range(1, a.steps + 1):
         ts = time.time()
         lr = a.lr * min(1.0, step / a.warmup)
+        if a.sched == 'cosine' and step > a.warmup:
+            lr = a.lr * 0.5 * (1 + math.cos(math.pi * (step - a.warmup) / max(1, a.steps - a.warmup)))
         for gr in opt.param_groups:
             gr['lr'] = lr
         batch = sample_step(D, rng, a.batch, a.list, a.p_sib)
@@ -431,22 +465,31 @@ def main():
         hist.append(rec)
         if step % 10 == 0 or step == 1:
             print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in rec.items()}), flush=True)
+        if a.fail_step and step == a.fail_step:
+            sps = float(np.median(times[10:]))
+            mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.type == 'cuda' else float('nan')
+            ff = dict(step=step, sec_per_step_median=sps, peak_mem_GiB=mem, threshold=a.fail_sec,
+                      gpu=torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu', ok=sps <= a.fail_sec)
+            (a.out / 'failfast.json').write_text(json.dumps(ff))
+            print('FAILFAST', json.dumps(ff), flush=True)
+            if not ff['ok']:
+                sys.exit(3)
+        if a.eval_every and (step % a.eval_every == 0 or step == a.steps):
+            periodic_eval(step)
     peak_mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.type == 'cuda' else float('nan')
     ck = dict(model=net.state_dict(), loss_params=lp.state_dict(), cfg=net.cfg, step=a.steps,
               contract=dict(nb=V.NB, fp_sha=V.FP_KEEP_SHA256, graph=V.GRAPH_CONTRACT, maxp=V.MAXP),
               terms=sorted(terms), weights=weights, fp_loss=dict(bce_w=a.fp_bce_w, tan_w=a.fp_tan_w),
               tau_freeze=a.tau_freeze, fp_bias_init=not a.no_fp_bias_init)
-    rng_e = np.random.default_rng(0)
-    v2q = [int(q) for q in rng_e.permutation(list(D.v2_lists))[:a.eval_n]]
     t_e = time.time()
-    if dev.type == 'cuda':
-        torch.cuda.empty_cache()
-    v2_res, calib = evaluate(net, D, v2q, D.v2_lists)
+    if evals and evals[-1]['step'] == a.steps:      # final periodic eval already covers the last step
+        v2_res, v3_res, calib = evals[-1]['v2'], evals[-1]['v3'], evals[-1]['calibration']
+    else:
+        if dev.type == 'cuda':
+            torch.cuda.empty_cache()
+        v2_res, calib = evaluate(net, D, v2q, D.v2_lists)
+        v3_res = evaluate(net, D, v3q, D.v3, calib)[0] if D.v3 else None
     ck['calibration'] = calib
-    v3_res = None
-    if D.v3:
-        v3q = [int(q) for q in list(D.v3)[:a.eval_n]]
-        v3_res, _ = evaluate(net, D, v3q, D.v3, calib)
     ck['init_model'] = init_state
     torch.save(ck, a.out / 'hybrid_v2_smoke.pt')
     st = np.asarray(times[10:] or times)
@@ -461,7 +504,9 @@ def main():
                    loss_first10_mean={k: float(np.mean([h[k] for h in hist[:10]])) for k in parts},
                    loss_last10_mean={k: float(np.mean([h[k] for h in hist[-10:]])) for k in parts},
                    v2=v2_res, v3=v3_res, eval_sec=time.time() - t_e, calibration=calib,
-                   prep_report=D.report, wall_sec=time.time() - t0)
+                   prep_report=D.report, wall_sec=time.time() - t0, sched=a.sched, best=best,
+                   evals=[dict(step=e['step'], v2_cal=e['v2']['mrr_calibrated'],
+                               v3_cal=e['v3']['mrr_calibrated'] if e['v3'] else None) for e in evals])
     (a.out / 'history.json').write_text(json.dumps(hist))
     (a.out / 'smoke_summary.json').write_text(json.dumps(summary, indent=1, default=float))
     print(json.dumps({k: v for k, v in summary.items() if k != 'prep_report'}, indent=1, default=float), flush=True)
