@@ -173,6 +173,10 @@ TIMS_LIBS = ('plasma_spikein_internal_lib', 'plant_natural_products_spikein_extr
 TIMS_LIB = 'tims/data_clean_tmp/library_spectra/all_sorted_library_spectra.parquet'
 
 
+def _lst(v):
+    return [float(x) for x in (v if isinstance(v, (list, tuple)) else json.loads(v))]
+
+
 def parse_tims(R):
     """Only the timsTOF spike-in libraries; the nist23 rows of this file are never read (NIST is banned)."""
     smap = json.loads((R / 'tims/data_clean_tmp/cache/inchikey_smiles_map.json').read_text())
@@ -185,7 +189,7 @@ def parse_tims(R):
         ik = d['inchikey_2d'][i] or ''
         smi = smap.get(ik) or smap.get(ik[:14]) or next((v for k, v in smap.items() if k[:14] == ik[:14]), None) \
             if ik else None
-        mz, it = json.loads(d['normalized_mzs'][i]), json.loads(d['normalized_intensities'][i])
+        mz, it = _lst(d['normalized_mzs'][i]), _lst(d['normalized_intensities'][i])
         yield rec('tims_bench', TIMS_LIB, d['__index_level_0__'][i], smi, None, d['normalized_adduct'][i],
                   fnum(d['precursor_mz'][i]), mz, it, None, 'timsTOF', lib=d['ingest_lib'][i], inchikey=ik)
 
@@ -296,7 +300,15 @@ def main():
 
     rep = collections.OrderedDict()
     recs = []
+    import pickle
     for src, g in gens:
+        cache = O / f'parsed_{src}.pkl'
+        if cache.exists():
+            c0, rs = pickle.loads(cache.read_bytes())
+            rep[src] = c0; recs.extend(rs)
+            log(src, 'from cache', len(rs))
+            continue
+        n0 = len(recs)
         c = rep.setdefault(src, collections.Counter())
         for r in g():
             c['raw_records'] += 1
@@ -329,6 +341,7 @@ def main():
                 continue
             r['mzs'], r['its'] = [k[0] for k in keep], [k[1] for k in keep]
             recs.append(r)
+        cache.write_bytes(pickle.dumps((c, recs[n0:]), protocol=5))
         log(src, dict(c.most_common(8)))
 
     log('chemistry for', len({r['struct_key'] for r in recs}), 'unique structures')
@@ -475,7 +488,7 @@ def spot(r, R):
              f"pmz={r['precursor_mz']} ppm={r['ppm']:.2f} ce_ev={r['ce']} peaks={len(r['mzs'])}"]
     if r['source'] == 'tims_bench':
         t = pq.read_table(R / TIMS_LIB, filters=[('__index_level_0__', '=', int(r['loc']))]).to_pylist()[0]
-        mz, it = json.loads(t['normalized_mzs']), json.loads(t['normalized_intensities'])
+        mz, it = _lst(t['normalized_mzs']), _lst(t['normalized_intensities'])
         raw_hdr = f"RAW ik={t['inchikey_2d']} lib={t['ingest_lib']} adduct={t['normalized_adduct']} pmz={t['precursor_mz']}"
     elif r['source'] == 'msnlib':
         t = pq.read_table(R / 'msnlib_ms2.parquet', filters=[('identifier', '=', r['loc'])]).to_pylist()[0]
