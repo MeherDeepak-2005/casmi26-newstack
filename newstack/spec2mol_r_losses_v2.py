@@ -1,4 +1,4 @@
-"""HybridV2 losses: L = 1.0 L_list_res + 0.5 L_fp + 0.25 L_peak + 0.25 L_global + 0.03 L_KoLeo, plus V2 calibration.
+"""HybridV2 losses: L = 1.0 L_list_res + 0.5 L_fp + 0.6 L_peak + 0.25 L_global + 0.03 L_KoLeo, plus V2 calibration.
 
 L_fp              160 * BCE + 16 * (1 - continuous Tanimoto); fp_head bias initialised to NP per-bit log-odds
 L_peak            presence BCE (observed vs hard-negative m/z) + Huber on log(1 + 100 * rel. intensity), observed
@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-WEIGHTS = dict(list_res=1.0, fp=0.5, peak=0.25, global_=0.25, koleo=0.03)  # dot-product decoder: step-100 GNN grad 1.0 -> 2.62, 0.25 -> 0.70 (local B64)
+WEIGHTS = dict(list_res=1.0, fp=0.5, peak=0.6, global_=0.25, koleo=0.03)  # GraphGPS + dot-product decoder: step-100 GNN grad 0.25 -> 0.28 (local B64), 0.6 -> ~0.66
 TAU_MIN, TAU_MAX, TAU_INIT = 0.02, 0.10, 0.07
 FP_BCE_W, FP_TAN_W = 160.0, 16.0  # 8x the 20/2 start: step-100 encoder grad 0.09 -> ~0.7 (local B64 calibration)
 

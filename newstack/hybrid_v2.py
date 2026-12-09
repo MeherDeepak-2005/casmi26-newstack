@@ -108,43 +108,79 @@ class BondMessageBlock(nn.Module):
         return h + self.drop(self.update(torch.cat([x, agg], -1)))
 
 
-class PoolWhiten(nn.Module):
-    """ZCA whitening of the pooled GNN state from detached running statistics (no gradient through the
-    statistics). Eigenvalues are floored at floor * max so near-null directions are not blown up.
-    Identity until fit() or the first refresh."""
+RW_STEPS, SPD_MAX = 16, 16          # RWSE walk lengths 1..16; SPD buckets 0..16 + 17 = unreachable / > 16 / pad
 
-    def __init__(self, dim, momentum=0.05, floor=1e-3, refresh=25):
+
+@torch.no_grad()
+def dense_structure(g):
+    """Per-graph dense structure for a GraphBatch: node -> (graph, slot), RWSE [n_atoms, 16] (fp32),
+    shortest-path distance buckets [G, N, N] (long, 0..17)."""
+    dev = g.atoms.device
+    sizes = g.sizes
+    n = int(sizes.max()) if g.num_graphs else 1
+    start = sizes.cumsum(0) - sizes
+    slot = torch.arange(len(g.graph_index), device=dev) - start[g.graph_index]
+    with torch.autocast(device_type=dev.type, enabled=False):
+        A = torch.zeros(g.num_graphs, n, n, device=dev)
+        if g.edges.shape[1]:
+            src, dst = g.edges
+            gs = g.graph_index[src]
+            A[gs, slot[src], slot[dst]] = 1.0
+            A[gs, slot[dst], slot[src]] = 1.0
+        deg = A.sum(-1, keepdim=True)
+        P = A / deg.clamp_min(1)
+        rw, Pk = [], P
+        for _ in range(RW_STEPS):
+            rw.append(torch.diagonal(Pk, dim1=-2, dim2=-1))
+            Pk = Pk @ P
+        rwse = torch.stack(rw, -1)[g.graph_index, slot]                     # [n_atoms, 16]
+        eye = torch.eye(n, device=dev, dtype=torch.bool).expand(g.num_graphs, n, n)
+        dist = torch.full((g.num_graphs, n, n), SPD_MAX + 1, device=dev, dtype=torch.long)
+        dist[eye] = 0
+        reach = eye.float()
+        for k in range(1, SPD_MAX + 1):
+            new = (reach @ A + reach) > 0
+            dist[new & (reach == 0)] = k
+            reach = new.float()
+    valid = torch.arange(n, device=dev)[None] < sizes[:, None]           # [G, N]
+    return slot, rwse, dist, valid
+
+
+class GlobalAttnBlock(nn.Module):
+    """GraphGPS global branch: pre-LN multi-head self-attention over all atoms of each molecule with a learnable
+    shortest-path-distance bias, then a SwiGLU FFN. Attention is chunked over graphs to bound memory."""
+
+    def __init__(self, width, heads, dropout, spd_emb, chunk=512):
         super().__init__()
-        self.momentum, self.floor, self.refresh = momentum, floor, refresh
-        self.register_buffer('mean', torch.zeros(dim))
-        self.register_buffer('cov', torch.eye(dim))
-        self.register_buffer('W', torch.eye(dim))
-        self.register_buffer('calls', torch.zeros((), dtype=torch.long))
+        self.heads, self.hd, self.dropout, self.chunk = heads, width // heads, dropout, chunk
+        self.spd_emb = spd_emb                     # shared nn.Embedding(SPD_MAX + 2, heads)
+        self.norm1 = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.out = nn.Linear(width, width)
+        self.norm2 = nn.LayerNorm(width)
+        self.w12 = nn.Linear(width, 2 * width)
+        self.w3 = nn.Linear(width, width)
+        self.drop = nn.Dropout(dropout)
 
-    @torch.no_grad()
-    def _solve(self):
-        ev, U = torch.linalg.eigh(self.cov.double())
-        ev = ev.clamp_min(self.floor * float(ev.max()))
-        self.W.copy_(((U / ev.sqrt()) @ U.T).float())
+    def attend(self, h, g, slot, dist, valid):
+        G, n = valid.shape
+        x = h.new_zeros(G, n, h.shape[-1])
+        x[g.graph_index, slot] = self.norm1(h)
+        outs = []
+        for s in range(0, G, self.chunk):
+            xs, ds, vs = x[s:s + self.chunk], dist[s:s + self.chunk], valid[s:s + self.chunk]
+            b = len(xs)
+            q, k, v = self.qkv(xs).view(b, n, 3, self.heads, self.hd).unbind(2)
+            bias = self.spd_emb(ds).permute(0, 3, 1, 2).to(q.dtype)          # [b, H, n, n]
+            bias = bias.masked_fill(~vs[:, None, None, :], float('-inf'))
+            a = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                               attn_mask=bias, dropout_p=self.dropout if self.training else 0.0)
+            outs.append(self.out(a.transpose(1, 2).reshape(b, n, -1)))
+        return torch.cat(outs)[g.graph_index, slot]
 
-    @torch.no_grad()
-    def fit(self, x):
-        x = x.double()
-        self.mean.copy_(x.mean(0).float())
-        self.cov.copy_(torch.cov((x - x.mean(0)).T).float())
-        self._solve()
-
-    def forward(self, x):
-        if self.training and len(x) > 1:
-            with torch.no_grad():
-                xd = x.detach().float()
-                m = xd.mean(0)
-                self.mean.lerp_(m, self.momentum)
-                self.cov.lerp_(torch.cov((xd - m).T), self.momentum)
-                self.calls += 1
-                if int(self.calls) % self.refresh == 0:
-                    self._solve()
-        return (x.float() - self.mean) @ self.W
+    def ffn(self, h):
+        a, u = self.w12(self.norm2(h)).chunk(2, -1)
+        return h + self.drop(self.w3(self.drop(F.silu(a) * u)))
 
 
 def fourier(x, w):
@@ -154,12 +190,13 @@ def fourier(x, w):
 
 class HybridV2(nn.Module):
     def __init__(self, size='M', nb=V.NB, dropout=0.1, fp_bit_dropout=0.1, nfreq=20, npair_freq=12, cond_dim=64,
-                 graph_depth=4, peak_freq=12, pool_max=True, pool_whiten=True):
+                 graph_depth=4, peak_freq=12, pool_max=True, graph_heads=8, attn_chunk=512, pool_ln=False):
         super().__init__()
         c = SIZES[size]
         self.cfg = dict(size=size, nb=nb, dropout=dropout, fp_bit_dropout=fp_bit_dropout, nfreq=nfreq,
                         npair_freq=npair_freq, cond_dim=cond_dim, graph_depth=graph_depth, peak_freq=peak_freq,
-                        pool_max=pool_max, pool_whiten=pool_whiten)
+                        pool_max=pool_max, graph_heads=graph_heads, attn_chunk=attn_chunk,
+                        pool_ln=pool_ln)
         w, g, fw = c['width'], c['graph_width'], c['fp_width']
         self.nb, self.heads, self.fp_bit_dropout = nb, c['heads'], fp_bit_dropout
         self.register_buffer('w', 2 * math.pi / torch.logspace(math.log10(1000.0), math.log10(0.1), nfreq))
@@ -181,17 +218,19 @@ class HybridV2(nn.Module):
         # ---- molecule tower
         self.atom_in = nn.Linear(V.ATOM_DIM, g)
         self.bond_in = nn.Linear(V.BOND_DIM, g)
+        self.rw_in = nn.Linear(RW_STEPS, g)
         self.gnn = nn.ModuleList([BondMessageBlock(g, dropout) for _ in range(graph_depth)])
+        # GraphGPS: global SPD-biased self-attention branch in every layer (one SPD bias table per layer)
+        self.gps = nn.ModuleList([GlobalAttnBlock(g, graph_heads, dropout, nn.Embedding(SPD_MAX + 2, graph_heads),
+                                                  attn_chunk) for _ in range(graph_depth)])
         self.jk = nn.Linear((graph_depth + 1) * g, g)
         self.jk_norm = nn.LayerNorm(g)
         self.att_gate = nn.Linear(g, 1)
-        self.pool_max = pool_max
+        self.pool_max, self.pool_ln = pool_max, pool_ln
         pd = (3 if pool_max else 2) * g
         self.pool_dim = pd
         # cross-molecule centring of the pooled state: removes the shared component that put siblings at cos 1.0
         self.pool_bn = nn.BatchNorm1d(pd, affine=False, momentum=0.05)
-        # per-dimension centring alone left siblings at cos ~0.997 (pooled dims strongly correlated) -> whiten
-        self.pool_whiten = PoolWhiten(pd) if pool_whiten else nn.Identity()
         self.fp_mlp = nn.Sequential(nn.Linear(nb, fw), nn.SiLU(), nn.Linear(fw, fw))
         # ---- (adduct, CE) FiLM, applied right before the projection heads
         self.cond_adduct = nn.Embedding(V.NADD, cond_dim)  # row 0 = UNKNOWN_ADDUCT
@@ -259,11 +298,13 @@ class HybridV2(nn.Module):
 
     # ------------------------------------------------------------------ molecule side
     def mol_backbone(self, g):
-        """Condition-free pooled GNN state [N, 2*graph_width] = (attention pool, mean pool) of the JK node states."""
-        h, e = self.atom_in(g.atoms), self.bond_in(g.bonds)
+        """Condition-free pooled GraphGPS state [N, pool_dim] = BN(attention pool, mean pool[, max pool]) of the JK node states."""
+        slot, rwse, dist, valid = dense_structure(g)
+        h, e = self.atom_in(g.atoms) + self.rw_in(rwse), self.bond_in(g.bonds)
         hs = [h]
-        for layer in self.gnn:
-            h = layer(h, e, g.edges)
+        for layer, glob in zip(self.gnn, self.gps):
+            h = layer(h, e, g.edges) + glob.drop(glob.attend(h, g, slot, dist, valid)).to(h.dtype)  # local MPNN + global
+            h = glob.ffn(h)
             hs.append(h)
         h = self.jk_norm(self.jk(torch.cat(hs, -1)))
         idx = g.graph_index
@@ -278,7 +319,8 @@ class HybridV2(nn.Module):
         if self.pool_max:
             mx = torch.full((g.num_graphs, h.shape[-1]), -1e4, device=h.device, dtype=h.dtype)
             parts.append(mx.scatter_reduce(0, idx[:, None].expand_as(h), h, 'amax'))
-        return self.pool_whiten(self.pool_bn(torch.cat(parts, -1).float()))
+        h = self.pool_bn(torch.cat(parts, -1).float())
+        return F.layer_norm(h, h.shape[-1:]) if self.pool_ln else h   # per-molecule scale removal after centring
 
     def fp_features(self, fp):
         fp = fp.float()

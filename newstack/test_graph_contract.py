@@ -188,25 +188,41 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(sc.shape, (2, 3))
         self.assertTrue(torch.isfinite(sc).all())
 
-    def test_pool_whiten_and_dot_decoder(self):
-        from hybrid_v2 import PoolWhiten
-        torch.manual_seed(0)
-        x = torch.randn(4000, 6) @ torch.tensor([[3., 2.9, 0, 0, 0, 0], [0, .5, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0],
-                                                  [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1], [.2, 0, 0, 0, 0, .3]])
-        w = PoolWhiten(6, floor=1e-6).eval()
-        w.fit(x)
-        c = torch.cov(w(x).T)
-        self.assertLess(float((c - torch.eye(6)).abs().max()), 0.05)  # whitened -> identity covariance
+    def test_dot_decoder_and_bias_free_heads(self):
         net = HybridV2('S').eval()
-        self.assertFalse(any(isinstance(m, torch.nn.Linear) and m.in_features > 64 + 8 and m.out_features <= 2
-                             for m in net.peak_q.modules()))          # no direct phi -> scalar output path
         self.assertIsNone(net.e2_head[-1].bias)
         self.assertIsNone(net.e3_head[-1].bias)
+        self.assertFalse(hasattr(net, 'peak_dec'))                   # no concatenated [e3, phi] MLP decoder
         from hybrid_v2 import E3
-        e3 = torch.zeros(2, E3)
-        pres, inten = net.peak_decode(e3 + 1e-30, torch.tensor([[50., 80.], [60., 90.]]), torch.full((2,), 150.),
-                                      torch.full((2,), 30.), torch.ones(2), torch.ones(2, dtype=torch.long))
-        self.assertEqual(pres.shape, (2, 2))
+        mz = torch.tensor([[50., 80.], [60., 90.]])
+        args = (torch.full((2,), 150.), torch.full((2,), 30.), torch.ones(2), torch.ones(2, dtype=torch.long))
+        e3 = torch.nn.functional.normalize(torch.randn(2, E3), dim=-1)
+        p1, i1 = net.peak_decode(e3, mz, *args)
+        p2, i2 = net.peak_decode(-e3, mz, *args)                      # strict dot product: e3 -> -e3 flips the outputs
+        self.assertTrue(torch.allclose(i1, -i2, atol=1e-6))
+        self.assertTrue(torch.allclose(p1 - net.pres_bias, -(p2 - net.pres_bias), atol=1e-6))
+
+    def test_anthraquinone_regioisomers_distinct_at_init(self):
+        """2,6- vs 2,7-dihydroxyanthraquinone (OH ~9 bonds apart) must give distinct fp32 e2 at step 0."""
+        from hybrid_v2 import dense_structure
+        store, fp = make_store(['O=C1c2ccc(O)cc2C(=O)c2ccc(O)cc21', 'O=C1c2ccc(O)cc2C(=O)c2cc(O)ccc21'] + SMILES)
+        torch.manual_seed(0)
+        net = HybridV2('M')
+        n = len(SMILES) + 2
+        with torch.no_grad():
+            net.train()
+            net.mol_backbone(batch_from_store(store, torch.arange(n)))   # BN statistics
+            net.eval()
+            g = batch_from_store(store, torch.arange(2))
+            _, rwse, dist, _ = dense_structure(g)
+            self.assertFalse(torch.equal(torch.sort(dist[0].flatten())[0], torch.sort(dist[1].flatten())[0])
+                             and torch.equal(torch.sort(rwse[:16], 0)[0], torch.sort(rwse[16:], 0)[0]))
+            hg = net.mol_backbone(g)
+            c = net.condition(torch.zeros(1, dtype=torch.long), torch.zeros(1), torch.zeros(1))
+            _, e2, e3 = net.mol_heads(hg, None, c)
+        self.assertEqual(e2.dtype, torch.float32)
+        self.assertLess(round(float(e2[0] @ e2[1]), 6), 1.0)
+        self.assertLess(round(float(e3[0] @ e3[1]), 6), 1.0)
 
     def test_fp_bias_init_and_tau_cap(self):
         bits = torch.zeros(10, V.NB)

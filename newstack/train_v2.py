@@ -25,7 +25,7 @@ from muon import build_optimizer, QKClip  # noqa: E402
 SEED = 20261209
 TRUNK = ('peak.', 'pair_bias.', 'meta.', 'adduct.', 'adduct_peak.', 'blocks.', 'norm.')
 TRUNK_EXACT = ('unk_ce', 'cls')
-MOL_TRUNK = ('atom_in.', 'bond_in.', 'gnn.', 'jk.', 'jk_norm.', 'att_gate.')
+MOL_TRUNK = ('atom_in.', 'bond_in.', 'rw_in.', 'gnn.', 'gps.', 'jk.', 'jk_norm.', 'att_gate.')
 
 
 class Trainable(torch.nn.Module):
@@ -224,27 +224,11 @@ def bn_warm(net, D, n_batches=64, bs=512, seed=0):
     net.train()
     g = torch.Generator().manual_seed(seed)
     ids = torch.as_tensor(D.train_ids)
-    wh = net.pool_whiten
-    batches = [ids[torch.randint(len(ids), (bs,), generator=g)].to(D.fp.device) for _ in range(n_batches)]
-    if hasattr(wh, 'fit'):
-        wh.eval()                                  # BN statistics first, whitening untouched
-    for b in batches:
+    for _ in range(n_batches):
+        b = ids[torch.randint(len(ids), (bs,), generator=g)].to(D.fp.device)
         net.mol_backbone(batch_from_store(D.g, b))
     bn.momentum = mom
-    if hasattr(wh, 'fit'):                         # then fit ZCA on the BN-normalised pooled state
-        net.eval()
-        h = torch.cat([wh_in(net, D, b) for b in batches[:16]])
-        wh.fit(h)
     net.train(was)
-
-
-def wh_in(net, D, b):
-    """Pooled state after BN, before whitening (eval-mode BN)."""
-    wh, net.pool_whiten = net.pool_whiten, torch.nn.Identity()
-    try:
-        return net.mol_backbone(batch_from_store(D.g, b))
-    finally:
-        net.pool_whiten = wh
 
 
 def trunk_params(net):
@@ -363,7 +347,6 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--size', default='M')
     ap.add_argument('--no-pool-max', action='store_true')
-    ap.add_argument('--no-pool-whiten', action='store_true')
     ap.add_argument('--steps', type=int, default=200)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--list', type=int, default=32)
@@ -392,7 +375,7 @@ def main():
     terms = set(a.terms.replace('base', 'list_res,fp,global_').split(','))
     cfg = dict(meta_drop=0.10, fp_mod_drop=0.175, terms=terms, fp_bce_w=a.fp_bce_w, fp_tan_w=a.fp_tan_w)
     weights = dict(LS.WEIGHTS, fp=a.w_fp, peak=a.w_peak)
-    net = HybridV2(a.size, pool_max=not a.no_pool_max, pool_whiten=not a.no_pool_whiten).to(dev)
+    net = HybridV2(a.size, pool_max=not a.no_pool_max).to(dev)
     np_ids = torch.as_tensor(D.tiers[0], device=dev)
     fp_bias = LS.np_logodds_bias(D.fp[np_ids])
     if not a.no_fp_bias_init:
