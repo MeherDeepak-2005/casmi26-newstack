@@ -105,11 +105,16 @@ def parse_msnlib(path):
 def iter_text_records(fh, mgf):
     """Yields (byte_offset, header dict (upper keys), peaks list) from an MGF or MSP binary file handle."""
     off, hdr, peaks, start = 0, {}, [], None
+    try:
+        nxt = fh.tell()
+    except (OSError, AttributeError):
+        nxt = 0
     while True:
-        pos = fh.tell()
+        pos = nxt
         raw = fh.readline()
         if not raw:
             break
+        nxt += len(raw)
         s = raw.decode('utf-8', 'replace').strip()
         if mgf:
             if s == 'BEGIN IONS':
