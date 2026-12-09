@@ -301,15 +301,15 @@ def main():
     rep = collections.OrderedDict()
     recs = []
     import pickle
-    for src, g in gens:
-        cache = O / f'parsed_{src}.pkl'
+    for gi, (src, g) in enumerate(gens):
+        cache = O / f'parsed_{gi:02d}_{src}.pkl'
         if cache.exists():
             c0, rs = pickle.loads(cache.read_bytes())
-            rep[src] = c0; recs.extend(rs)
+            rep.setdefault(src, collections.Counter()).update(c0); recs.extend(rs)
             log(src, 'from cache', len(rs))
             continue
         n0 = len(recs)
-        c = rep.setdefault(src, collections.Counter())
+        c = collections.Counter()
         for r in g():
             c['raw_records'] += 1
             if r['lib'] is not None:
@@ -342,6 +342,7 @@ def main():
             r['mzs'], r['its'] = [k[0] for k in keep], [k[1] for k in keep]
             recs.append(r)
         cache.write_bytes(pickle.dumps((c, recs[n0:]), protocol=5))
+        rep.setdefault(src, collections.Counter()).update(c)
         log(src, dict(c.most_common(8)))
 
     log('chemistry for', len({r['struct_key'] for r in recs}), 'unique structures')
