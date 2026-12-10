@@ -27,6 +27,8 @@ import score_proxy as sp  # noqa: E402
 from chem import ION_OFFSETS  # noqa: E402
 
 MIX = {1: 0.25, 2: 0.45, 3: 0.30}
+TAG = ''          # cache suffix for analog lists (set from --n-parents / --hide-panel)
+HIDE_PANEL = False
 
 
 def panel_queries(panel, truth):
@@ -52,11 +54,14 @@ def _run(job):
 
 
 def analog_lists(panel, truth, workers):
-    path = ROOT / f'newstack/out/analogs_{panel}.json'
+    path = ROOT / f'newstack/out/analogs_{panel}{TAG}.json'
     if path.exists():
         return json.loads(path.read_text())
     jobs = panel_queries(panel, truth)
     se.load_globals()
+    if HIDE_PANEL:
+        import gen_bench
+        se.LIB_HIDE = gen_bench.panel_hide()
     out, t0 = {}, time.time()
     with mp.get_context('fork').Pool(workers) as pool:
         for n, r in enumerate(pool.imap_unordered(_run, jobs), 1):
@@ -127,7 +132,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--panels', default='vis400,np250')
     ap.add_argument('--workers', type=int, default=6)
+    ap.add_argument('--n-parents', type=int, default=se.N_PARENTS)
+    ap.add_argument('--hide-panel', action='store_true')
     a = ap.parse_args()
+    global TAG, HIDE_PANEL
+    se.N_PARENTS, HIDE_PANEL = a.n_parents, a.hide_panel
+    TAG = f'_np{a.n_parents}' + ('_hp' if a.hide_panel else '')
     allres = {}
     for panel in a.panels.split(','):
         table, gen3 = evaluate(panel, a.workers)
@@ -136,7 +146,7 @@ def main():
         print(f"{'strategy':14s} " + ' '.join(f'{c:>7s}' for c in ('c1', 'c2', 'c3', 'raw', 'mix')))
         for n, row in table.items():
             print(f'{n:14s} ' + ' '.join(f"{row.get(c, float('nan')):7.3f}" for c in ('c1', 'c2', 'c3', 'raw', 'mix')))
-    (ROOT / 'newstack/out/gate_eval.json').write_text(json.dumps(allres, indent=1))
+    (ROOT / f'newstack/out/gate_eval{TAG}.json').write_text(json.dumps(allres, indent=1))
 
 
 if __name__ == '__main__':
