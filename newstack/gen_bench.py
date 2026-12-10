@@ -30,6 +30,8 @@ from chem import ION_OFFSETS, fragment_ions, mod_cos, prep_peaks  # noqa: E402
 N_PARENTS = 16
 MAX_POOL = 3000
 LM = None
+FXN = None
+FX_TOP = 200
 
 
 def panel_hide():
@@ -61,13 +63,63 @@ def load_queries(panel):
     return qs
 
 
-def init(hide, gens):
+PS = None
+
+
+def init(hide, gens, ps_path=None, n_parents=16):
+    global PS, N_PARENTS
+    N_PARENTS = n_parents
+    if ps_path:
+        d = pd.read_parquet(ps_path)
+        PS = {k: dict(zip(g.i, g.lgb)) for k, g in d[d.panel == 'np250'].groupby('molecule_id')}
     se.load_globals()
     se.LIB_HIDE = hide
+    global FXN, LM
+    if FRAGX:
+        import torch, fragx as FX
+        torch.set_num_threads(1)
+        ck = torch.load(ROOT / 'runs/fragx/fragx_best.pt', map_location='cpu', weights_only=False)
+        FXN = FX.FragX(**ck['cfg']).eval(); FXN.load_state_dict(ck['model'])
     if 'lm' in gens:
-        global LM
         import gen_lm
         LM = gen_lm.Sampler(str(HERE / 'out/np_lm.pt'), device='cpu')
+
+
+FRAGX = False
+
+
+def fragx_scores(smiles, qspecs, m_q):
+    import torch, fragx as FX
+    fr = [FX.enumerate_fragments(x) for x in smiles]
+    ok = [f is not None for f in fr]
+    out = np.full(len(smiles), np.nan)
+    idx = [i for i, o in enumerate(ok) if o]
+    if not idx:
+        return out
+    P = []
+    for qmode, qmz, qit in qspecs:
+        pk = FX.prep_peaks(qmz, qit, m_q)
+        if pk is not None:
+            P.append((pk, qmode))
+    if not P:
+        return out
+    B, K = len(P), len(idx)
+    mz = np.full((B, FX.PMAX), 100.0); it = np.zeros((B, FX.PMAX)); pm = np.zeros((B, FX.PMAX), bool)
+    for i, ((m, t), _) in enumerate(P):
+        mz[i, :len(m)], it[i, :len(m)], pm[i, :len(m)] = m, t, True
+    fm = np.zeros((K, FX.FMAX)); ff = np.zeros((K, FX.FMAX, FX.NFEAT), np.float32); fk = np.zeros((K, FX.FMAX), bool)
+    for j, i in enumerate(idx):
+        m, f = fr[i]; fm[j, :len(m)], ff[j, :len(m)], fk[j, :len(m)] = m, f, True
+    sc = np.zeros(K)
+    with torch.no_grad():
+        for c in range(0, K, 64):
+            sl = slice(c, c + 64); k = fm[sl].shape[0]
+            s = FXN(torch.as_tensor(mz), torch.as_tensor(it, dtype=torch.float32), torch.as_tensor(pm),
+                    torch.as_tensor([q[1] for q in P]), torch.as_tensor(np.repeat(fm[None, sl], B, 0)),
+                    torch.as_tensor(np.repeat(ff[None, sl], B, 0)), torch.as_tensor(np.repeat(fk[None, sl], B, 0)))
+            sc[c:c + k] = s.float().mean(0).numpy()
+    out[idx] = sc
+    return out
 
 
 def run(args):
@@ -97,7 +149,11 @@ def run(args):
                 if qmode == pmode:
                     best = max(best, mod_cos(qmz, qit, pmz, pit, shift))
         pscore[i] = best
-    ranked = sorted(pscore, key=lambda i: -pscore[i])[:N_PARENTS]
+    if PS is not None:
+        ps = PS.get(f'np250|{mid}', {})
+        ranked = sorted(pscore, key=lambda i: -ps.get(i, -1e9))[:N_PARENTS]
+    else:
+        ranked = sorted(pscore, key=lambda i: -pscore[i])[:N_PARENTS]
     out = dict(molecule_id=mid, cls=cls, n_parents=len(ranked), sec_parents=round(time.time() - t0, 1), gens={})
     # parent reachability inside the ranked parents (does any ranked parent sit within 2 edits of the truth?)
     pools = {}
@@ -174,6 +230,17 @@ def run(args):
             z = lambda v: (v - np.nanmean(v)) / (np.nanstd(v) + 1e-9)  # noqa: E731
             base = z(F['pw']) + z(F['cos']) + 0.3 * z(F['np'])
             variants = {'site': base}
+            top = np.argsort(-base, kind='stable')[:FX_TOP] if FRAGX else []
+            fx = np.full(len(keys), np.nan)
+            if FRAGX:
+                fx[top] = fragx_scores([pool[keys[j]]['smi'] for j in top], qspecs, m_q)
+            if np.isfinite(fx).any():
+                lo = np.nanmin(fx) - 10
+                fxf = np.where(np.isfinite(fx), fx, lo)
+                variants['fragx'] = fxf
+                zf = np.where(np.isfinite(fx), (fx - np.nanmean(fx)) / (np.nanstd(fx) + 1e-9), -10)
+                variants['site+fragx'] = base + zf
+                variants['site+2fragx'] = base + 2 * zf
             if np.isfinite(F['lp']).any():
                 lp = np.where(np.isfinite(F['lp']), F['lp'], np.nanmin(F['lp']))
                 variants['site+lm'] = base + 0.5 * z(lp)
@@ -196,6 +263,8 @@ def main():
     ap.add_argument('--panel', default='np250')
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--workers', type=int, default=8)
+    ap.add_argument('--parent-scores', default='')
+    ap.add_argument('--n-parents', type=int, default=16)
     ap.add_argument('--out', default=str(ROOT / 'analysis/out/gen_bench.json'))
     a = ap.parse_args()
     gens = a.gens.split(',')
@@ -205,7 +274,7 @@ def main():
     hide = panel_hide()
     print(f'{len(qs)} queries, {len(hide)} hidden identities', flush=True)
     res, t0 = [], time.time()
-    with mp.Pool(a.workers, initializer=init, initargs=(hide, gens)) as p:
+    with mp.Pool(a.workers, initializer=init, initargs=(hide, gens, a.parent_scores or None, a.n_parents)) as p:
         for i, r in enumerate(p.imap_unordered(run, [q + (gens,) for q in qs])):
             res.append(r)
             if i % 25 == 0:
@@ -224,7 +293,7 @@ def summarize(res):
         pool = np.median([x['pool'] for x in rs])
         sec = np.mean([x['sec'] for x in rs])
         line = f'{g:10s} recall {gen:.3f}  pool median {pool:.0f}  gen sec {sec:.1f}'
-        for v in ('site', 'site+lm', 'lm'):
+        for v in ('site', 'fragx', 'site+fragx', 'site+2fragx', 'site+lm', 'lm'):
             rk = [x.get('ranks', {}).get(v) for x in rs]
             if any(k is not None for k in rk):
                 rr = np.mean([1 / k if k and k <= 25 else 0 for k in rk])
